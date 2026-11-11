@@ -1,6 +1,6 @@
 # OMAC: omniio multichannel audio codec
 
-Status: draft, version 1.
+Status: draft, version 2. Version 1 entries remain decodable (section 5.6).
 
 **Name.** OMAC stands for **O**mniio **M**ultichannel **A**udio **C**odec. It is
 unrelated to OMAC, the One-Key MAC (NIST CMAC) used in cryptography. Entries
@@ -21,7 +21,9 @@ Goals:
   index lookup; no bisection search, no sync-code scan.
 - Random access in channels: each channel of each block is a separate,
   byte-aligned, length-prefixed payload, so a reader skips channels without
-  parsing them. Decoding one channel of 16 costs 1/16 of the work.
+  parsing them. A payload is either self-contained or names one reference
+  channel (section 5.5); with the encoder's default, reading one channel of
+  16 decodes at most two.
 - All channels of a block are adjacent, so a time window of every channel is
   one contiguous byte range (one HTTP request).
 - Compressed size within about 1% of FLAC on speech arrays.
@@ -31,14 +33,17 @@ Goals:
 
 Non-goals:
 
-- **Inter-channel coding of any kind**, including FLAC's stereo modes. Measured
-  on CHiME-6 (S02 U01, 4 ch) and AMI (ES2003a Array1, 8 ch), predicting a
-  channel from a reference channel saved 1.8% and 2.2%: the residual is
-  dominated by noise that is uncorrelated across microphones. That gain does
-  not pay for making one channel's decode depend on another's.
-- Lossy coding, floating-point samples, streaming (append-only) writes.
-- Container metadata (tags, channel names, geometry). That lives in the
-  archive's `metadata.parquet`.
+- Joint coding that ties every channel to every other (matrixing, KLT). The
+  only inter-channel tool is the optional reference filter of section 5.5,
+  which an encoder can switch off (`ref_depth = 0`). Measured against
+  independent channels at the default level it saves 4.3% on DiPCo arrays
+  (7 microphones each) and 0.9% on CHiME-6 Kinects, and nothing on headsets,
+  close-talk microphones or the EasyCom glasses array, where the encoder
+  does not use it.
+- Lossy coding, 64-bit float samples, streaming (append-only) writes.
+- Structured container metadata (channel names, geometry, cue sheets,
+  pictures). Free-form text tags are supported (3.5); anything richer lives
+  in the archive's `metadata.parquet`.
 
 ## 2. Conventions
 
@@ -60,7 +65,10 @@ Non-goals:
 | valid_frames: u64 x C         |
 +-------------------------------+  40 + 8C
 | block_offset: u64 x (NB + 1)  |
-+-------------------------------+  40 + 8C + 8(NB + 1) = block_offset[0]
++-------------------------------+  40 + 8C + 8(NB + 1)
+| metadata chunks (3.5; may be  |
+| empty)                        |
++-------------------------------+  block_offset[0]
 | block 0                       |
 | block 1                       |
 | ...                           |
@@ -73,17 +81,18 @@ Non-goals:
 | Offset | Size | Field             | Constraint                                     |
 |-------:|-----:|-------------------|------------------------------------------------|
 | 0      | 4    | `magic`           | `b"OMAC"`                                      |
-| 4      | 2    | `version`         | `1`                                            |
+| 4      | 2    | `version`         | `2` (or `1`, section 5.6)                      |
 | 6      | 2    | `flags`           | bit 0 `PADDED` (3.2); other bits 0             |
 | 8      | 2    | `channels`        | 1..65535                                       |
 | 10     | 1    | `bits_per_sample` | 4..32                                          |
-| 11     | 1    | reserved          | 0                                              |
+| 11     | 1    | `sample_format`   | 0 integer, 1 or 2 float (3.4); 0 in version 1  |
 | 12     | 4    | `sample_rate`     | > 0, Hz                                        |
 | 16     | 4    | `block_size`      | 16..65536 frames                               |
 | 20     | 4    | `num_blocks`      | `ceil(num_frames / B)`; 0 iff `num_frames` = 0 |
 | 24     | 8    | `num_frames`      | frames per channel                             |
 | 32     | 4    | `header_crc`      | CRC-32C of bytes `[0, 32)` and `[40, block_offset[0])` |
-| 36     | 4    | reserved          | 0                                              |
+| 36     | 1    | `float_exp`       | 0..149 if `sample_format` = 1, else 0 (3.4)    |
+| 37     | 3    | reserved          | 0                                              |
 
 ### 3.2 Channel lengths
 
@@ -96,13 +105,59 @@ Non-goals:
 
 `block_offset[k]` is the offset of block `k`; `block_offset[NB]` is the entry
 size, so block `k` occupies `[block_offset[k], block_offset[k+1])`. Offsets
-are strictly increasing and `block_offset[0] = 40 + 8C + 8(NB + 1)`.
+are strictly increasing. `block_offset[0]` is at least `40 + 8C + 8(NB + 1)`
+(exactly that in version 1) and at most 2^26 bytes more; the bytes between
+the index and block 0 are the metadata chunks of section 3.5.
 
 Block `k` holds frames `[k*B, min((k+1)*B, num_frames))`; only the last block
 may be shorter. Every quantity needed to locate a block is either in the
 header or arithmetic on it, so a reader that knows `C` and `B` (they are also
 written to `metadata.parquet`) can fetch exactly the index entries of a
 window without reading the rest of the header.
+
+### 3.4 Sample format
+
+The codec proper codes integers. `sample_format` says what they stand for:
+
+| Value | Samples                  | A coded integer `v` stands for                    |
+|------:|--------------------------|---------------------------------------------------|
+| 0     | integer PCM              | `v`                                               |
+| 1     | 32-bit float, scaled     | the float `v * 2^-float_exp` (exact)              |
+| 2     | 32-bit float, bit pattern| the float with bits `v ^ ((v >> 31) & 0x7fffffff)` |
+
+Both float forms are lossless: decoding gives back the bits of every input
+sample.
+
+- **Scaled** covers float audio that is integer audio divided by a power of
+  two, which is what reading a 16- or 24-bit file as float gives. The
+  encoder uses it when one exponent `e <= 149` makes every sample
+  `integer * 2^-e` with the integers in 32 bits, and no sample is negative
+  zero, infinite or NaN. `bits_per_sample` is the width the integers need, so
+  such an entry costs what the integer file would.
+- **Bit pattern** covers everything else, NaN payloads included, with
+  `bits_per_sample` = 32. The fold above (its own inverse) maps the IEEE-754
+  bits to a signed integer whose order is the order of the floats, so the
+  predictors still see a waveform. It compresses less well than integer
+  audio: the low mantissa bits of processed float audio are close to noise.
+
+A decoder asked for floats from an integer entry returns `v / 2^(bps-1)`;
+asked for integers from a float entry it MUST refuse rather than convert.
+
+### 3.5 Metadata chunks
+
+The bytes `[40 + 8C + 8(NB + 1), block_offset[0])` are a sequence of chunks,
+each `type: 4 bytes`, `length: u32`, then `length` bytes. They are covered by
+`header_crc`. A reader that only wants audio never looks at them: blocks are
+located through the index alone. Readers MUST skip chunk types they do not
+know. A type appears at most once.
+
+| Type     | Content                                                                 |
+|----------|-------------------------------------------------------------------------|
+| `"TAGS"` | `count: u32`, then per tag `key_len: u16, key, value_len: u32, value`; keys and values are UTF-8. Keys may repeat; order is kept. |
+| `"MD5 "` | 16 bytes: the MD5 of the entry's audio (section 6).                      |
+
+An entry without tags or checksum has no metadata bytes and is byte-identical
+to what an encoder without this section writes.
 
 ## 4. Block layout
 
@@ -122,61 +177,78 @@ caller disabled checking.
 
 One payload codes `n` samples (`n` = the block's frame count) of one channel.
 It starts and ends on a byte boundary; bits after the last field up to the
-boundary are zero.
+boundary are zero. This section describes version 2; version 1 payloads are
+in 5.6.
 
 ```
-2 bits   type        0 CONSTANT, 1 VERBATIM, 2 FIXED, 3 LPC
-6 bits   wasted      0..bps-1 (see 5.1)
-...      type body
+1 bit    has_ref
+6 bits   wasted       0..bps-1 (5.1)
+if has_ref:           reference filter (5.5)
+  16 bits  ref        channel index, less than this channel's
+  4 bits   ntaps-1    ntaps = 1..16
+  4 bits   rprec-1    rprec = 1..15
+  5 bits   rshift     0..31
+  9 bits   delay      signed, -256..255 frames
+  ntaps x rprec bits signed  tap[0..ntaps-1]
+sub-block tree (5.4)
 ```
 
-Let `w = bps - wasted`, the width of the coded values.
-
-| Type     | Body                                                                              |
-|----------|-----------------------------------------------------------------------------------|
-| CONSTANT | `w` bits signed: the value of every sample                                        |
-| VERBATIM | `n` x `w` bits signed                                                             |
-| FIXED    | 3 bits order `p` (0..4); `w` bits signed `x[0]`; residual (5.3)                   |
-| LPC      | 5 bits `p-1` (`p` = 1..32); 4 bits `prec-1` (`prec` = 1..15); 5 bits `shift` (0..31); `p` x `prec` bits signed `coef[1..p]`; `w` bits signed `x[0]`; residual (5.3) |
+Let `w = bps - wasted`, the width of the coded values `v[0..n-1]`.
 
 ### 5.1 Wasted bits
 
-Samples are coded shifted right by `wasted`: the decoder computes the values
-`v[i]` and outputs `v[i] << wasted`. It removes trailing zero bits shared by
-every sample of the block (for example 16-bit audio stored in a 24-bit file).
+Coded values are stored shifted right by `wasted`: it removes trailing zero
+bits shared by every coded value of the payload (for example 16-bit audio in
+a 24-bit file). Without a reference the samples are `x[i] = v[i] << wasted`;
+with one, see 5.5.
 
-### 5.2 Prediction
+### 5.2 Sub-blocks and prediction
 
-`x` are the coded values (before the `wasted` shift). For `i = 1..n-1`,
-`x[i] = pred(i) + r[i]` where `r` is the residual and:
+The tree (5.4) cuts the payload into sub-blocks `[lo, hi)`. Each is coded as:
+
+```
+2 bits   type        0 CONSTANT, 1 VERBATIM, 2 FIXED, 3 LPC
+...      type body
+```
+
+| Type     | Body                                                                              |
+|----------|-----------------------------------------------------------------------------------|
+| CONSTANT | `w` bits signed: the value of every sample of the sub-block                       |
+| VERBATIM | `hi - lo` x `w` bits signed                                                       |
+| FIXED    | 3 bits order `p` (0..4); if `lo = 0`: `w` bits signed `v[0]`; residual (5.3)      |
+| LPC      | 5 bits `p-1` (`p` = 1..32); 4 bits `prec-1` (`prec` = 1..15); 5 bits `shift` (0..31); `p` x `prec` bits signed `coef[1..p]`; if `lo = 0`: `w` bits signed `v[0]`; residual (5.3) |
+
+Prediction runs over the whole payload: indices are positions in the block,
+and a sub-block's predictor reads the samples of earlier sub-blocks as
+history. Only `v[0]` of the block is stored raw. For every `i` in the
+sub-block except `i = 0`, `v[i] = pred(i) + r[i]` where:
 
 | `i`              | `pred(i)`                                  |
 |------------------|--------------------------------------------|
-| `i = 1 < p`      | `x[0]`                                     |
-| `2 <= i < p`     | `2x[i-1] - x[i-2]`                         |
-| `i >= p`         | FIXED: the order-`p` polynomial predictor below; LPC: `(sum_{j=1..p} coef[j] * x[i-j]) >> shift` |
+| `i = 1 < p`      | `v[0]`                                     |
+| `2 <= i < p`     | `2v[i-1] - v[i-2]`                         |
+| `i >= p`         | FIXED: the order-`p` polynomial predictor below; LPC: `(sum_{j=1..p} coef[j] * v[i-j]) >> shift` |
 
-The first two rows (warm-up) apply only while `i < p`.
+The first two rows (warm-up) apply only while `i < p`, that is, near the
+start of the block; a sub-block that starts at `lo >= p` never uses them.
 
 Fixed polynomial predictors (FLAC's):
-`p=0: 0`, `p=1: x[i-1]`, `p=2: 2x[i-1] - x[i-2]`,
-`p=3: 3x[i-1] - 3x[i-2] + x[i-3]`,
-`p=4: 4x[i-1] - 6x[i-2] + 4x[i-3] - x[i-4]`.
+`p=0: 0`, `p=1: v[i-1]`, `p=2: 2v[i-1] - v[i-2]`,
+`p=3: 3v[i-1] - 3v[i-2] + v[i-3]`,
+`p=4: 4v[i-1] - 6v[i-2] + 4v[i-3] - v[i-4]`.
 
 Arithmetic is on 64-bit signed integers; `>>` is an arithmetic shift (floor).
 For `bps <= 32`, `prec <= 15` and `p <= 32` the LPC sum fits in 51 bits.
-Every reconstructed `x[i]` MUST lie in `[-2^(w-1), 2^(w-1))`; a decoder
+Every reconstructed `v[i]` MUST lie in `[-2^(w-1), 2^(w-1))`; a decoder
 rejects the block otherwise.
-
-The warm-up rule (rows 1 and 2) replaces FLAC's verbatim warm-up samples:
-blocks stay independent, and only `x[0]` is stored raw.
 
 ### 5.3 Residual
 
-The residual covers `r[1..n-1]`, coded with partitioned Rice codes:
+A sub-block of `m = hi - lo` frames has one residual per frame, except that
+the first sub-block (`lo = 0`) has none for frame 0. Partitioned Rice codes:
 
 ```
-4 bits   po             partition order 0..15; n must be divisible by 2^po
+4 bits   po             partition order 0..15; m must be divisible by 2^po
 for each of the 2^po partitions:
   5 bits   k            Rice parameter 0..30; 31 = escape
   if escape: 6 bits  e  raw width 0..63, then each residual as e bits signed
@@ -184,21 +256,86 @@ for each of the 2^po partitions:
   else:     each residual Rice-coded with parameter k
 ```
 
-Partition `j` holds `n >> po` residuals, except partition 0, which holds
-`(n >> po) - 1` (because `r[0]` does not exist).
+Partition `j` holds `m >> po` residuals, except partition 0 of the first
+sub-block, which holds one fewer.
 
 Rice code of a residual `r`: map it to `u = (r << 1) ^ (r >> 63)` (zigzag),
 write `u >> k` zero bits, a one bit, then the low `k` bits of `u`.
 
 Reading past the end of the payload is an error.
 
+### 5.4 Sub-block tree
+
+The payload is a binary tree written depth-first. A node covering `m` frames
+at depth `d` (the root is the whole payload at depth 0):
+
+```
+if m >= 32 and d < 8:  1 bit  split
+if split:  the node for the first floor(m / 2) frames, then the node for the rest
+else:      one sub-block (5.2)
+```
+
+Short or deep nodes carry no split bit and are always a sub-block. Sub-blocks
+let the predictor follow sound that changes within a block (speech at 16 kHz
+is not stationary over 4096 frames) without making blocks, the unit of random
+access and of per-block overhead, smaller.
+
+### 5.5 Reference channel
+
+A payload with `has_ref` codes the difference between its channel and a short
+FIR filter of another channel of the same block. With `y` the decoded samples
+of channel `ref` in this block (`y[j] = 0` for `j` outside `[0, n)`):
+
+```
+x[i] = (v[i] << wasted) + ((sum_{k=0..ntaps-1} tap[k] * y[i + k - floor(ntaps / 2) - delay]) >> rshift)
+```
+
+`delay` moves the filter: a positive value means this channel hears the
+sound that many frames after the reference does. The taps straddle that
+point, so the filter also covers fractional delays and the gain and tone
+difference between two microphones. Every `x[i]` MUST lie in
+`[-2^(bps-1), 2^(bps-1))`.
+
+`ref` MUST be less than the payload's own channel index, and a chain of
+references (a channel whose reference has a reference, and so on) MUST NOT be
+longer than 8; a decoder rejects the block otherwise. Blocks stay independent
+of each other. A reader that wants channel `c` decodes its chain first; the
+reference encoder limits chains to `ref_depth` (default 1), so by default
+that is one extra channel.
+
+### 5.6 Version 1 payloads
+
+An entry with `version = 1` has no sub-blocks and no reference channels. Its
+payload is
+
+```
+2 bits   type        as in 5.2
+6 bits   wasted
+...      type body of a single sub-block [0, n)
+```
+
+and decodes as a version 2 payload without `has_ref` whose tree is one
+sub-block. Encoders write version 2.
+
 ## 6. Integrity
 
-- `header_crc` covers the fixed header (except the CRC and the reserved word
-  after it), `valid_frames` and the block index.
+- `header_crc` covers the fixed header (except the CRC itself and the four
+  bytes after it), `valid_frames`, the block index and the metadata chunks.
 - `block_crc` covers each block from its size table to its last byte.
 - CRC-32C (Castagnoli) is used because x86 (SSE4.2) and ARMv8 compute it in
   hardware.
+- **Audio MD5** (optional, chunk `"MD5 "`): the MD5 of the decoded audio of
+  the whole entry, padding included. For integer entries it is FLAC's
+  definition, so the value equals the one in a FLAC file of the same audio:
+  the frames in order, channels interleaved, each sample as a little-endian
+  two's-complement integer of `ceil(bits_per_sample / 8)` bytes. For float
+  entries each sample is its four IEEE-754 bytes, little-endian.
+
+The CRCs detect damage to the stored bytes and are checked on every read. The
+MD5 is end to end: it is computed by the encoder from the samples it was
+given, before coding, so comparing it after a full decode also catches an
+encoder or decoder that produced the wrong samples under valid CRCs. It costs
+a full decode, so it is checked on request (`verify`), not on ordinary reads.
 
 ## 7. Channels of unequal length
 
@@ -214,8 +351,10 @@ decides:
 
 For both `"truncate"` and `"pad"` the encoder also records the original lengths
 in the archive row (`source_frames`). Differing sample rates are always an
-error. Differing integer bit depths are coded at the largest; floating-point
-input is an error.
+error. Differing integer bit depths are coded at the largest. Float sources
+are stored as float (3.4) when every source is float; mixing float and
+integer sources is an error unless a target bit depth is given, which
+quantizes the float ones.
 
 Why the default is an error: in CHiME-6 the four channels of one Kinect always
 match, but different arrays of one session differ by 0.2 to 2.8 s, and by
@@ -235,11 +374,27 @@ Non-normative; describes the intended reader.
   `B` = 4096). A longer index is read whole if it is at most 4 MiB (one more
   request), and otherwise only the entries `k0..k1+1` of the window are read. The header and index are cached per entry and process,
   so a cold remote read costs two requests and a warm one a single request.
-- **Channel subset**: when the subset is small relative to `C`, the reader
-  MAY fetch the size tables and then coalesced runs of payloads instead of
-  whole blocks; otherwise it fetches whole blocks and skips locally.
+- **Channel subset**: a reader decodes the requested channels and, for any
+  that has a reference (5.5), its chain. When the subset is small relative to
+  `C`, it MAY fetch the size tables and then coalesced runs of payloads
+  (references included) instead of whole blocks; otherwise it fetches whole
+  blocks and skips locally.
 - **Output**: `(frames, channels)`, float32 in [-1, 1) by default, or the
-  integer dtype on request, decoded straight into the output array.
+  integer dtype on request, decoded straight into the output array. Float
+  entries give back their float32 samples bit for bit.
+- **Seeking**: sample-accurate and O(1). The block holding frame `f` is
+  `f // B`, its bytes are two index entries away, and a block decodes
+  without any earlier block. There is no seek table to search and no need to
+  scan for sync codes, which is what FLAC seeking does.
+- **Streaming reads**: a reader can play or process an entry of any length
+  in bounded memory by walking the index and fetching a few blocks at a time
+  (`omac_stream` in omniio). Each block is self-contained and carries its own
+  CRC, so damage costs one block, not the rest of the entry.
+- **Streaming writes are not supported.** The header holds `num_frames` and
+  the index precedes the blocks, so an encoder needs the whole entry (or at
+  least its length and all coded blocks) before it can write the first byte.
+  That suits archives, where entries are written once from complete files; a
+  live-capture layout (index as a trailer) is listed in section 11.
 
 ## 9. Reference implementation
 
@@ -249,31 +404,90 @@ Non-normative; describes the intended reader.
 - Decode parallel over (block, channel) pairs with rayon, GIL released. The
   thread count is a parameter, default 1, because a PyTorch DataLoader already
   runs one process per worker.
-- Encoder (non-normative choices): Levinson-Durbin on windowed
-  autocorrelation, orders up to 32 at the highest level, FIXED and CONSTANT
-  tried for every payload, partition order and Rice parameters chosen by exact
-  bit count. Compression levels 0..8.
+- Encoder (non-normative choices).
+  - Analysis: a Tukey-windowed autocorrelation of the smallest sub-blocks
+    (512 frames at the default level), computed in exact integer arithmetic
+    on the windowed samples scaled to 15 bits by the sub-block's peak.
+  - Sub-block tree: a larger sub-block is estimated from the sum of its
+    parts' autocorrelations, and a node is split when its children are
+    estimated cheaper. Sub-blocks of up to four units are coded from those
+    sums; larger ones get their own analysis. The top levels code every
+    alternative instead.
+  - Per sub-block: Levinson-Durbin, the best one or two orders by estimated
+    size, the best fixed predictor when its estimate is within reach. The
+    candidates are compared on a coarse partition plan and the full Rice
+    partition search is run for the winner only. For samples of up to 16
+    bits, coefficient precision is lowered where needed to keep
+    `sum|coef| * 2^(w-1)` under `2^31`, so that encoder and decoder can use
+    16-bit vector arithmetic.
+  - Reference channel: a few blocks spread over the entry are probed first.
+    Channels that want no reference in any of them skip the search
+    everywhere, and the others try only the references that won. A 9-tap
+    filter is fitted by least squares (after a delay search from level 7
+    up); where the probe was not unanimous the choice is made on estimated
+    size, coding both ways only when close.
+  - Compression levels 0..8. Timed like libFLAC (in memory, no MD5), level 5
+    encodes about 1.25x as fast as `flac -5` and level 6 about 1.9x as fast
+    as `flac -8`, averaged over 14 real-audio sets.
+- Encoder and decoder use AVX2 where the CPU has it (the decoder for the
+  prediction loop, the reference filter and writing channels out). Every code path computes the
+  same integers and the same lane-wise floating-point sums, so output does
+  not depend on the CPU or the thread count.
 - omniio integration: `_detect_format` maps `b"OMAC"` to `omac`;
-  `audio_write(..., target_format="omac", length_mismatch=...)` accepts a
-  list of paths; `audio_read(..., channels=[...])`. Archive rows carry
+  `audio_write(..., target_format="omac", length_mismatch=..., omac_ref_depth=...)`
+  accepts a list of paths; `audio_read(..., channels=[...])`. Archive rows carry
   `channels, sample_rate, bits_per_sample, block_size, num_frames,
   num_blocks`.
 
 ## 10. Testing
 
-- Bit-exact round trip on: CHiME-6 arrays, AMI MDM arrays, random noise,
-  silence (CONSTANT), full-scale square waves, 1-frame and `B±1`-frame
-  entries, `bps` 4/8/16/24/32, `C` = 1, 2, 16, 300.
-- Every field limit and every error path (truncated payload, bad CRC, reserved
-  bits, out-of-range sample) has a test; the decoder is fuzzed with
-  `cargo-fuzz`.
-- Size compared with FLAC, and decode speed compared with soundfile (whole
-  entry, a 1 min window, one channel), on the same CHiME-6 and AMI excerpts as
-  the prototype.
+- Bit-exact round trip on: CHiME-6, DiPCo, AMI, EasyCom, LibriSpeech, VCTK,
+  EARS, DNS5, MAESTRO, MusicNet and Slakh excerpts, random noise, silence
+  (CONSTANT), full-scale square waves, 1-frame and `B±1`-frame entries,
+  `bps` 4/8/16/24/32, `C` = 1, 2, 16, 300.
+- Sub-blocks and reference channels: content that changes every few hundred
+  frames; array-like channels (one source, per-channel delay and gain), read
+  whole, in windows and as channel subsets, with one thread and several.
+- Version 1 entries written by the first encoder are kept as fixtures and
+  must decode to their recorded samples.
+- The AVX2 and baseline encoders must produce the same bytes.
+- Corrupt input must give an error, never a panic: a mutation test with CRCs
+  recomputed (run in debug, where integer overflow panics), and `cargo-fuzz`.
+- Edge cases (`tests/edge_cases.rs`): 16 signals (silence, DC and square
+  waves at both rails, hard-clipped and full-scale sines, full-scale noise,
+  impulses, clicks, wasted bits, gated bursts) at every bit depth 4..32;
+  every level 0..8 on stereo versions of them; sample rates from 1 Hz to
+  2^32 - 1 Hz including 11025, 22254, 37800, 44056, 47952 and the DSD rates;
+  0 to `3B + 7` frames around every block and sub-block boundary; 300
+  channels; and the same signals as 32-bit float with gain and above full
+  scale. Each case is checked through the whole-entry decoder, a window read
+  and `verify`.
+- Float (`tests/container.rs`): every class of bit pattern (NaN payloads,
+  infinities, negative zero, subnormals, random bits) comes back bit for bit.
+- Container (`tests/container.rs`): tags and MD5 round trip; the MD5 equals
+  FLAC's for the same audio (checked against `metaflac` in the Python tests);
+  `verify` reports a wrong MD5 under valid CRCs; unknown chunk types are
+  skipped; windows are decoded from only the bytes of their blocks.
+- At scale (`~/omac_bench/scale/verify_scale.py`, not part of CI): every
+  lossless entry of the OMNIIO audio archives is decoded, encoded, decoded
+  again and compared, then verified against its MD5.
+- Size and speed are compared with libFLAC on the same real excerpts
+  (`examples/bench_file.rs`).
 
 ## 11. Open questions
 
-- Default `B`: 4096 frames (256 ms at 16 kHz) matches FLAC; a smaller `B`
-  makes short windows cheaper and costs header bits.
+- Default `B`: the Python binding picks 4096 frames below 32 kHz and 8192
+  from there up. Larger blocks help music slightly and cost random-access
+  granularity.
+- Whether the reference delay earns its 9 bits. On CHiME-6 Kinects (up to
+  10 frames between microphones) and the EasyCom glasses, searching for a
+  delay saved nothing: in reverberant rooms the microphones are only
+  coherent at low frequencies, which each channel's own predictor already
+  covers. The reference encoder searches for one from level 7 up.
+- Streaming writes for live capture: a variant with `num_frames` unknown in
+  the header and the index written after the last block, located from the
+  end of the entry. Not needed for archives; it would let a recorder write
+  without buffering the entry.
+- A residual coder finer than Rice (table-driven ANS): estimated 0.2-1.6%.
 - Packaging: a separate optional wheel (proposed above) versus building
   omniio itself with maturin.

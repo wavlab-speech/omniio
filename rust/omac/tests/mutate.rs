@@ -31,7 +31,11 @@ fn fix_crcs(d: &mut [u8]) {
     if d.len() < hs {
         return;
     }
-    let crc = crc32c::crc32c_append(crc32c::crc32c(&d[..32]), &d[40..hs]);
+    // The header CRC also covers the metadata area, up to the first block.
+    let io0 = info.index_offset();
+    let first = u64::from_le_bytes(d[io0..io0 + 8].try_into().unwrap()) as usize;
+    let end = if first >= hs && first <= d.len() { first } else { hs };
+    let crc = crc32c::crc32c_append(crc32c::crc32c(&d[..32]), &d[40..end]);
     d[32..36].copy_from_slice(&crc.to_le_bytes());
     let io = info.index_offset();
     for k in 0..info.num_blocks as usize {
@@ -60,8 +64,32 @@ fn entries() -> Vec<Vec<u8>> {
                 if c == 1 { (rng.next() as i64 % hi) as i32 } else { walk[c] as i32 }
             })
             .collect();
-        let cfg = EncoderConfig { block_size: block, level, threads: 1 };
+        let cfg = EncoderConfig { block_size: block, level, threads: 1, ..Default::default() };
         out.push(encode(&x, ch, 16000, bps, None, &cfg).unwrap());
+    }
+    // Float entries of both kinds, with tags and an MD5, so that the
+    // metadata area and the format fields are present to be damaged.
+    let tags = vec![("TITLE".to_string(), "mutation".to_string()), ("k".to_string(), String::new())];
+    let cfg = EncoderConfig { block_size: 128, md5: true, ..Default::default() };
+    let f: Vec<f32> = (0..500 * 2).map(|i| ((rng.next() % 4001) as f32 - 2000.0) / 32768.0 * ((i % 7) as f32)).collect();
+    out.push(omac::encode_f32(&f, 2, 44100, None, &cfg, &tags).unwrap());
+    let f: Vec<f32> = (0..400).map(|i| ((i as f32) * 0.37).sin() * 0.9).collect();
+    out.push(omac::encode_f32(&f, 1, 48000, None, &cfg, &tags).unwrap());
+    // Correlated channels and changing content, so that reference filters
+    // and sub-block trees are present to be damaged.
+    let mut y = 0i64;
+    let x: Vec<i32> = (0..3000 * 3)
+        .map(|i| {
+            if i % 3 == 0 {
+                let step = if (i / 3 / 400) % 2 == 0 { 300 } else { 4000 };
+                y = (y + (rng.next() % (2 * step + 1)) as i64 - step as i64).clamp(-30000, 30000);
+            }
+            (y / (1 + (i % 3) as i64) + (rng.next() % 9) as i64 - 4) as i32
+        })
+        .collect();
+    for (level, ref_depth) in [(5u8, 1u8), (7, 2)] {
+        let cfg = EncoderConfig { block_size: 1024, level, threads: 1, ref_depth, ..Default::default() };
+        out.push(encode(&x, 3, 16000, 16, None, &cfg).unwrap());
     }
     out
 }

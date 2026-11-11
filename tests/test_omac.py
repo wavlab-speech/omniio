@@ -277,3 +277,171 @@ def test_audio_read_bytes(tmp_path):
     r = audio_read_bytes(raw, 1.0, 2.5, channels=[2, 0])
     assert r.file_type == "omac"
     assert np.array_equal(r.array, x[SR:round(2.5 * SR)][:, [2, 0]].astype(np.float32) / 32768)
+
+
+def test_inter_channel_prediction(tmp_path):
+    """Channels predicted from another channel read back exactly, alone or together."""
+    rng = np.random.default_rng(0)
+    src = _speechlike(SR * 6, 3).astype(np.float64)
+    # four microphones hearing one source through small delays, plus own noise
+    x = np.stack([np.roll(src, d) * g + rng.normal(0, 3, len(src)) for d, g in [(0, 1.0), (1, 0.8), (3, 0.6), (2, 0.9)]], 1)
+    x = np.clip(np.round(x), -32768, 32767).astype(np.int16)
+    raw, meta = audio_write((x, SR), "arr", target_format="omac")
+    independent, _ = audio_write((x, SR), "arr", target_format="omac", omac_ref_depth=0)
+    assert len(raw) < 0.97 * len(independent)
+    assert omac.read_info(raw[:40])["version"] == 2 and meta["block_size"] == 4096
+    y, _ = omac.decode(raw, dtype="int16")
+    assert np.array_equal(y, x)
+    p = tmp_path / "blob_0.bin"
+    p.write_bytes(raw)
+    ref = x.astype(np.float32) / 32768
+    for channels in ([3], [2, 0], [1, 1, 3], None):
+        r = audio_read(str(p), 0, len(raw), start_time=1.3, end_time=4.1, channels=channels)
+        want = ref[round(1.3 * SR):round(4.1 * SR)]
+        assert np.array_equal(r.array, want if channels is None else want[:, channels])
+    raw48, meta48 = audio_write((x, 48000), "arr", target_format="omac")
+    assert meta48["block_size"] == 8192
+
+
+def _bits(a):
+    return np.ascontiguousarray(a, dtype=np.float32).view(np.uint32)
+
+
+def test_float_is_stored_bit_for_bit(tmp_path):
+    from omniio.audio.read import audio_read_bytes
+
+    rng = np.random.default_rng(0)
+    # 16-bit audio as float (what a reader hands back): coded as integers.
+    scaled = np.stack([_speechlike(SR, s) for s in range(2)], 1).astype(np.float32) / 32768
+    # Full-mantissa floats, beyond [-1, 1], with every special value.
+    wild = (rng.standard_normal((SR, 2)) * 3).astype(np.float32)
+    wild[:8, 0] = [np.nan, np.inf, -np.inf, -0.0, 0.0, 1e-42, -3.4e38, 1.0]
+    wild[100:108, 1] = np.array([0x7FC01234, 0xFFFFFFFF, 1, 0x80000001, 0x7F800001, 0, 0x80000000, 0x3F800000],
+                               np.uint32).view(np.float32)
+    for x in (scaled, wild):
+        raw, meta = audio_write((x, SR), "f", target_format="omac", omac_checksum=True)
+        assert meta["sample_format"] == "float" and meta["bit_depth"] == 32
+        r = audio_read_bytes(raw)
+        assert r.array.dtype == np.float32 and np.array_equal(_bits(r.array), _bits(x))
+        w = audio_read_bytes(raw, 0.25, 0.75, channels=[1])
+        assert np.array_equal(_bits(w.array), _bits(x[SR // 4 : 3 * SR // 4, 1:2]))
+        with pytest.raises(ValueError, match="float32 only"):
+            omac.decode(raw, dtype="int16")
+        import hashlib
+
+        h = omac.verify(raw)
+        assert h["md5_checked"] and h["md5"] == hashlib.md5(np.ascontiguousarray(x, "<f4").tobytes()).hexdigest()
+    small = audio_write((scaled, SR), "f", target_format="omac")[0]
+    as_int = audio_write(((scaled * 32768).astype(np.int16), SR), "i", target_format="omac")[0]
+    assert abs(len(small) - len(as_int)) < 64  # the float form costs nothing extra
+
+    # A 32-bit float WAV, and float mixed with integer sources.
+    p = tmp_path / "f.wav"
+    sf.write(p, wild, SR, subtype="FLOAT")
+    raw, meta = omac_write(str(p), "f")
+    assert np.array_equal(_bits(audio_read_bytes(raw).array), _bits(wild))
+    with pytest.raises(ValueError, match="mix float and integer"):
+        omac_write([str(p), (_speechlike(SR, 1), SR)], "x")
+    raw, meta = omac_write([str(p), (_speechlike(SR, 1), SR)], "x", target_bit_depth=16)
+    assert meta["sample_format"] == "int" and meta["bit_depth"] == 16
+    d = tmp_path / "d.wav"
+    sf.write(d, wild, SR, subtype="DOUBLE")
+    with pytest.raises(ValueError, match="64-bit float"):
+        omac_write(str(d), "x")
+
+
+def test_integer_arrays_keep_their_level():
+    """An integer array's dtype is its depth; target_bit_depth must not attenuate it."""
+    from omniio.audio.read import audio_read_bytes
+
+    x = _speechlike(4000, 3)
+    want = x.astype(np.float32)[:, None] / 32768
+    for depth in (None, 16, 24, 32):
+        raw, meta = audio_write((x, SR), "a", target_format="omac", target_bit_depth=depth)
+        assert meta["bit_depth"] == (depth or 16)
+        assert np.array_equal(audio_read_bytes(raw).array, want)
+    # 16-bit values held in a wider array.
+    raw, meta = audio_write((x.astype(np.int64), SR), "a", target_format="omac", target_bit_depth=16)
+    assert meta["bit_depth"] == 16 and np.array_equal(audio_read_bytes(raw).array, want)
+    with pytest.raises(ValueError, match="outside the 32-bit range"):
+        audio_write((np.array([0, 3_000_000_000], np.int64), SR), "a", target_format="omac")
+    with pytest.raises(ValueError, match="outside the 16-bit range"):
+        audio_write((np.array([0, 40000], np.int32), SR), "a", target_format="omac", target_bit_depth=16)
+
+
+def test_tags_checksum_and_verify(tmp_path):
+    import hashlib
+
+    from omniio.audio.omac import omac_info, omac_verify
+    from omniio.audio.read import audio_read_bytes
+
+    x = np.stack([_speechlike(SR * 2, s) for s in range(3)], 1)
+    tags = {"TITLE": "テスト ✓", "session": "S01", "empty": ""}
+    raw, _ = audio_write((x, SR), "a", target_format="omac", omac_tags=tags, omac_checksum=True)
+    info = omac_info(raw)
+    assert info["tags"] == tags
+    assert info["md5"] == hashlib.md5(x.astype("<i2").tobytes()).hexdigest()
+    assert omac_verify(raw, threads=2)["md5_checked"]
+    assert np.array_equal(audio_read_bytes(raw, 0.5, 1.0, channels=[1]).array[:, 0],
+                          x[SR // 2 : SR, 1].astype(np.float32) / 32768)
+    plain, _ = audio_write((x, SR), "a", target_format="omac")
+    assert omac_info(plain)["md5"] is None and not omac_verify(plain)["md5_checked"]
+
+    # 24-bit: three bytes per sample, as FLAC hashes them.
+    x24 = (x.astype(np.int32) << 8) + 5
+    raw24, _ = audio_write((x24, SR), "a", target_format="omac", target_bit_depth=24, omac_checksum=True)
+    assert omac_info(raw24)["md5"] == hashlib.md5(x24.astype("<i4").view(np.uint8).reshape(-1, 4)[:, :3].tobytes()).hexdigest()
+
+    # Damage anywhere is reported: in the tags, the checksum, or the audio.
+    first = info["block_offsets"][0]
+    for at in (41, first - 5, first + 9, len(raw) - 2):
+        bad = bytearray(raw)
+        bad[at] ^= 0x04
+        with pytest.raises(ValueError):
+            omac_verify(bytes(bad))
+        if at < first:
+            with pytest.raises(ValueError):  # the header CRC, on an ordinary read
+                audio_read_bytes(bytes(bad), 0.0, 0.1)
+
+
+def test_checksum_is_flacs(tmp_path):
+    """The stored MD5 is the one FLAC stores for the same audio."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    metaflac = shutil.which("metaflac") or str(Path.home() / "omac_bench/ext/prefix/bin/metaflac")
+    if not Path(metaflac).exists():
+        pytest.skip("metaflac not available")
+    from omniio.audio.omac import omac_info
+
+    x = np.stack([_speechlike(SR, s) for s in range(2)], 1)
+    for subtype, data in (("PCM_16", x), ("PCM_24", (x.astype(np.int32) << 16) + (7 << 8))):
+        p = tmp_path / f"{subtype}.flac"
+        sf.write(p, data, SR, subtype=subtype)
+        want = subprocess.run([metaflac, "--show-md5sum", str(p)], capture_output=True, text=True, check=True).stdout.strip()
+        if set(want) == {"0"}:
+            pytest.skip("libsndfile wrote no MD5")
+        raw, _ = omac_write(str(p), "a", checksum=True)
+        assert omac_info(raw)["md5"] == want
+
+
+def test_stream_reads_in_bounded_chunks():
+    from omniio.audio.omac import omac_stream
+
+    x = np.stack([_speechlike(SR * 5, s) for s in range(2)], 1)
+    raw, _ = audio_write((x, SR), "a", target_format="omac", omac_block_size=1024)
+    want = x.astype(np.float32) / 32768
+    spans = []
+
+    def fetch(lo, hi):
+        spans.append(hi - lo)
+        return raw[lo:hi]
+
+    parts = [a for _, a in omac_stream(fetch, len(raw), chunk_frames=4096)]
+    assert np.array_equal(np.concatenate(parts), want)
+    assert max(len(a) for a in parts) <= 4096 and len(parts) == -(-len(x) // 4096)
+    assert max(spans[1:]) < len(raw) // 10  # after the header, only a chunk's blocks at a time
+    parts = [a for _, a in omac_stream(fetch, len(raw), 3000, start_time=0.7, end_time=3.1, channels=[1])]
+    assert np.array_equal(np.concatenate(parts)[:, 0], want[round(0.7 * SR) : round(3.1 * SR), 1])
+    assert list(omac_stream(fetch, len(raw), start_time=2.0, end_time=2.0)) == []

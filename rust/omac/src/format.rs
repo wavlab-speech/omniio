@@ -3,7 +3,21 @@
 use crate::Error;
 
 pub const MAGIC: &[u8; 4] = b"OMAC";
-pub const VERSION: u16 = 1;
+/// Written by the encoder. Version 1 entries (single-predictor payloads, no
+/// reference channels) are still decoded.
+pub const VERSION: u16 = 2;
+pub const VERSION_V1: u16 = 1;
+
+/// A sub-block of at least this many frames may be split in two (spec 5.4).
+pub const MIN_SPLIT: usize = 32;
+pub const MAX_TREE_DEPTH: u32 = 8;
+pub const MAX_REF_TAPS: usize = 16;
+/// Width of the signed reference delay field, in frames.
+pub const REF_DELAY_BITS: u32 = 9;
+/// Longest chain of reference channels (a channel whose reference has a
+/// reference, and so on).
+pub const MAX_REF_DEPTH: u32 = 8;
+
 pub const FIXED_HEADER_SIZE: usize = 40;
 pub const FLAG_PADDED: u16 = 1;
 
@@ -22,9 +36,22 @@ pub const MAX_PREC: u32 = 15;
 pub const MAX_PARTITION_ORDER: u32 = 15;
 pub const RICE_ESCAPE: u32 = 31;
 
+/// How the coded integers map to samples (header byte 11, spec 3.4).
+pub const FORMAT_INT: u8 = 0;
+/// 32-bit float samples that are all `integer * 2^-float_exp`.
+pub const FORMAT_FLOAT_SCALED: u8 = 1;
+/// 32-bit float samples as their bit patterns, sign-folded (bps = 32).
+pub const FORMAT_FLOAT_BITS: u8 = 2;
+/// Largest `float_exp`: the exponent of the smallest subnormal.
+pub const MAX_FLOAT_EXP: u8 = 149;
+
+/// Largest metadata area between the block index and block 0.
+pub const MAX_METADATA: u64 = 1 << 26;
+
 /// The fields of the 40-byte fixed header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamInfo {
+    pub version: u16,
     pub flags: u16,
     pub channels: u32,
     pub bits_per_sample: u32,
@@ -32,6 +59,10 @@ pub struct StreamInfo {
     pub block_size: u32,
     pub num_blocks: u32,
     pub num_frames: u64,
+    /// `FORMAT_INT`, `FORMAT_FLOAT_SCALED` or `FORMAT_FLOAT_BITS`.
+    pub sample_format: u8,
+    /// For `FORMAT_FLOAT_SCALED`: samples are `integer * 2^-float_exp`.
+    pub float_exp: u8,
 }
 
 impl StreamInfo {
@@ -44,6 +75,7 @@ impl StreamInfo {
     ) -> Result<Self, Error> {
         let num_blocks = num_frames.div_ceil(block_size.max(1) as u64);
         let info = StreamInfo {
+            version: VERSION,
             flags: 0,
             channels,
             bits_per_sample,
@@ -52,6 +84,8 @@ impl StreamInfo {
             num_blocks: u32::try_from(num_blocks)
                 .map_err(|_| Error::Invalid("more than 2^32 - 1 blocks".into()))?,
             num_frames,
+            sample_format: FORMAT_INT,
+            float_exp: 0,
         };
         info.validate()?;
         Ok(info)
@@ -79,6 +113,12 @@ impl StreamInfo {
                 self.block_size
             )));
         }
+        match self.sample_format {
+            FORMAT_INT if self.float_exp == 0 => {}
+            FORMAT_FLOAT_SCALED if self.float_exp <= MAX_FLOAT_EXP && self.version != VERSION_V1 => {}
+            FORMAT_FLOAT_BITS if self.float_exp == 0 && self.bits_per_sample == 32 && self.version != VERSION_V1 => {}
+            _ => return Err(Error::Invalid("invalid sample format fields".into())),
+        }
         if self.num_frames.div_ceil(self.block_size as u64) != self.num_blocks as u64 {
             return Err(Error::Invalid("num_blocks does not match num_frames".into()));
         }
@@ -104,10 +144,12 @@ impl StreamInfo {
     pub fn to_bytes(&self) -> [u8; FIXED_HEADER_SIZE] {
         let mut h = [0u8; FIXED_HEADER_SIZE];
         h[0..4].copy_from_slice(MAGIC);
-        h[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        h[4..6].copy_from_slice(&self.version.to_le_bytes());
         h[6..8].copy_from_slice(&self.flags.to_le_bytes());
         h[8..10].copy_from_slice(&(self.channels as u16).to_le_bytes());
         h[10] = self.bits_per_sample as u8;
+        h[11] = self.sample_format;
+        h[36] = self.float_exp;
         h[12..16].copy_from_slice(&self.sample_rate.to_le_bytes());
         h[16..20].copy_from_slice(&self.block_size.to_le_bytes());
         h[20..24].copy_from_slice(&self.num_blocks.to_le_bytes());
@@ -124,13 +166,14 @@ impl StreamInfo {
             return Err(Error::Invalid("not an OMAC entry (bad magic)".into()));
         }
         let version = u16::from_le_bytes([data[4], data[5]]);
-        if version != VERSION {
+        if version != VERSION && version != VERSION_V1 {
             return Err(Error::Invalid(format!("unsupported OMAC version {version}")));
         }
-        if data[11] != 0 || data[36..40] != [0, 0, 0, 0] {
+        if data[37..40] != [0, 0, 0] {
             return Err(Error::Invalid("reserved header bytes are not zero".into()));
         }
         let info = StreamInfo {
+            version,
             flags: u16::from_le_bytes([data[6], data[7]]),
             channels: u16::from_le_bytes([data[8], data[9]]) as u32,
             bits_per_sample: data[10] as u32,
@@ -138,6 +181,8 @@ impl StreamInfo {
             block_size: u32::from_le_bytes(data[16..20].try_into().unwrap()),
             num_blocks: u32::from_le_bytes(data[20..24].try_into().unwrap()),
             num_frames: u64::from_le_bytes(data[24..32].try_into().unwrap()),
+            sample_format: data[11],
+            float_exp: data[36],
         };
         info.validate()?;
         Ok(info)
@@ -156,6 +201,10 @@ pub struct Header {
     pub info: StreamInfo,
     pub valid_frames: Vec<u64>,
     pub block_offsets: Vec<u64>,
+    /// Tags (spec 3.5), in file order.
+    pub tags: Vec<(String, String)>,
+    /// MD5 of the audio (spec 6), when the entry carries one.
+    pub md5: Option<[u8; 16]>,
 }
 
 impl Header {
@@ -166,10 +215,23 @@ impl Header {
         if data.len() < hs {
             return Err(Error::Truncated);
         }
+        // Block 0 follows the index, after an optional metadata area that the
+        // header CRC covers too.
+        let io = info.index_offset();
+        let first = u64::from_le_bytes(data[io..io + 8].try_into().unwrap());
+        let meta_ok = first >= hs as u64 && first - hs as u64 <= MAX_METADATA && (first == hs as u64 || info.version != VERSION_V1);
+        if !meta_ok {
+            return Err(Error::Invalid("block_offset[0] does not follow the header".into()));
+        }
+        let first = first as usize;
+        if data.len() < first {
+            return Err(Error::Truncated);
+        }
         let stored = u32::from_le_bytes(data[32..36].try_into().unwrap());
-        if header_crc(&data[..FIXED_HEADER_SIZE], &data[FIXED_HEADER_SIZE..hs]) != stored {
+        if header_crc(&data[..FIXED_HEADER_SIZE], &data[FIXED_HEADER_SIZE..first]) != stored {
             return Err(Error::Corrupt("header CRC mismatch"));
         }
+        let (tags, md5) = parse_metadata(&data[hs..first])?;
         let u64s = |lo: usize, n: usize| -> Vec<u64> {
             (0..n)
                 .map(|i| u64::from_le_bytes(data[lo + 8 * i..lo + 8 * i + 8].try_into().unwrap()))
@@ -185,14 +247,79 @@ impl Header {
         if padded != (info.flags & FLAG_PADDED != 0) {
             return Err(Error::Invalid("PADDED flag does not match valid_frames".into()));
         }
-        if block_offsets[0] != hs as u64 {
-            return Err(Error::Invalid("block_offset[0] does not follow the header".into()));
-        }
         let min_block = 4 + 5 * c as u64; // crc, sizes, >= 1 byte per payload
         // checked: a corrupt offset near u64::MAX must not wrap around.
         if block_offsets.windows(2).any(|w| w[0].checked_add(min_block).is_none_or(|m| w[1] < m)) {
             return Err(Error::Invalid("block offsets not increasing".into()));
         }
-        Ok(Header { info, valid_frames, block_offsets })
+        Ok(Header { info, valid_frames, block_offsets, tags, md5 })
     }
+}
+
+/// Metadata chunks (spec 3.5): `type[4] length[u32] data`, back to back.
+/// Unknown types are skipped.
+pub fn parse_metadata(mut data: &[u8]) -> Result<(Vec<(String, String)>, Option<[u8; 16]>), Error> {
+    let mut tags = Vec::new();
+    let mut md5 = None;
+    let bad = || Error::Corrupt("malformed metadata");
+    while !data.is_empty() {
+        if data.len() < 8 {
+            return Err(bad());
+        }
+        let len = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        let body = data.get(8..8 + len).ok_or_else(bad)?;
+        match &data[..4] {
+            b"MD5 " => md5 = Some(<[u8; 16]>::try_from(body).map_err(|_| bad())?),
+            b"TAGS" => {
+                let mut b = body;
+                let take = |n: usize, b: &mut &[u8]| -> Result<Vec<u8>, Error> {
+                    let (head, rest) = b.split_at_checked(n).ok_or_else(bad)?;
+                    *b = rest;
+                    Ok(head.to_vec())
+                };
+                let count = u32::from_le_bytes(take(4, &mut b)?.try_into().unwrap());
+                for _ in 0..count {
+                    let klen = u16::from_le_bytes(take(2, &mut b)?.try_into().unwrap()) as usize;
+                    let key = String::from_utf8(take(klen, &mut b)?).map_err(|_| bad())?;
+                    let vlen = u32::from_le_bytes(take(4, &mut b)?.try_into().unwrap()) as usize;
+                    let value = String::from_utf8(take(vlen, &mut b)?).map_err(|_| bad())?;
+                    tags.push((key, value));
+                }
+                if !b.is_empty() {
+                    return Err(bad());
+                }
+            }
+            _ => {}
+        }
+        data = &data[8 + len..];
+    }
+    Ok((tags, md5))
+}
+
+/// The metadata area for the given tags and checksum.
+pub fn write_metadata(tags: &[(String, String)], md5: Option<[u8; 16]>) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    if !tags.is_empty() {
+        let mut body = (tags.len() as u32).to_le_bytes().to_vec();
+        for (k, v) in tags {
+            let klen = u16::try_from(k.len()).map_err(|_| Error::Invalid("tag key longer than 65535 bytes".into()))?;
+            let vlen = u32::try_from(v.len()).map_err(|_| Error::Invalid("tag value too long".into()))?;
+            body.extend_from_slice(&klen.to_le_bytes());
+            body.extend_from_slice(k.as_bytes());
+            body.extend_from_slice(&vlen.to_le_bytes());
+            body.extend_from_slice(v.as_bytes());
+        }
+        out.extend_from_slice(b"TAGS");
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+    }
+    if let Some(d) = md5 {
+        out.extend_from_slice(b"MD5 ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&d);
+    }
+    if out.len() as u64 > MAX_METADATA {
+        return Err(Error::Invalid("metadata larger than 64 MiB".into()));
+    }
+    Ok(out)
 }

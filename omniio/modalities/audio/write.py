@@ -100,7 +100,10 @@ def audio_write(
     target_bit_depth: Optional[int] = None,
     length_mismatch: str = "error",
     omac_level: int = 5,
-    omac_block_size: int = 4096,
+    omac_block_size: Optional[int] = None,
+    omac_ref_depth: int = 1,
+    omac_tags=None,
+    omac_checksum: bool = False,
 ) -> Tuple[bytes, dict]:
     """
     Read an audio file (or in-memory array), optionally convert format/bit depth,
@@ -120,7 +123,12 @@ def audio_write(
         length_mismatch:  'omac' only: 'error' (default), 'truncate' or 'pad'
                           when the sources of one entry differ in length.
         omac_level:       'omac' only: compression level 0..8.
-        omac_block_size:  'omac' only: frames per block.
+        omac_block_size:  'omac' only: frames per block (default: by sample rate).
+        omac_ref_depth:   'omac' only: 0 codes channels independently; 1 (default)
+                          allows prediction from one other channel of the entry.
+        omac_tags:        'omac' only: dict of text tags stored in the entry.
+        omac_checksum:    'omac' only: store an MD5 of the audio, checked by
+                          ``omniio.audio.omac.omac_verify``.
 
     With ``target_format='omac'``, ``audio_path`` may also be a list of
     sources (paths or arrays) whose channels form one entry; see
@@ -135,7 +143,8 @@ def audio_write(
         return omac_write(
             audio_path, item_id, target_bit_depth=target_bit_depth,
             length_mismatch=length_mismatch, level=omac_level,
-            block_size=omac_block_size,
+            block_size=omac_block_size, ref_depth=omac_ref_depth,
+            tags=omac_tags, checksum=omac_checksum,
         )
     if isinstance(audio_path, list):
         raise ValueError("a list of audio sources needs target_format='omac'")

@@ -54,36 +54,82 @@ def _omac():
 Source = Union[str, Path, Tuple[np.ndarray, int]]
 
 
+_FLOAT_SUBTYPES = ("FLOAT", "DOUBLE")
+
+
+def _quantize(data: np.ndarray, bits: int) -> np.ndarray:
+    scale = 2 ** (bits - 1)
+    # NaN has no level: it becomes silence. Infinities clip.
+    q = np.clip(np.round(np.nan_to_num(data.astype(np.float64), nan=0.0, posinf=2.0, neginf=-2.0) * scale), -scale, scale - 1)
+    return q.astype(np.int32)
+
+
 def _load_source(src: Source, bit_depth: Optional[int]) -> Tuple[np.ndarray, int, int, str]:
-    """(int64 samples (frames, channels), sample_rate, bits, label)."""
+    """(samples (frames, channels), sample_rate, bits, label).
+
+    ``samples`` is int32 holding ``bits``-bit values, or float32 (``bits`` 0)
+    for float sources that are to be stored as they are.
+    """
     if isinstance(src, tuple):
         data, sr = src
         data = np.asarray(data)
         if data.ndim == 1:
             data = data[:, None]
+        if data.ndim != 2:
+            raise ValueError(f"array must be (frames,) or (frames, channels), not {data.shape}")
         if np.issubdtype(data.dtype, np.integer):
-            bits = bit_depth or 8 * data.dtype.itemsize
-            return data.astype(np.int64), int(sr), bits, "array"
-        bits = bit_depth or 16
-        scale = 2 ** (bits - 1)
-        q = np.clip(np.round(data.astype(np.float64) * scale), -scale, scale - 1)
-        return q.astype(np.int64), int(sr), bits, "array"
+            # An integer array holds samples of its dtype's width; with a
+            # narrower target_bit_depth its values are taken to be of that
+            # depth already (16-bit audio in an int32 array).
+            bits = min(8 * data.dtype.itemsize, 32)
+            if bit_depth is not None and bit_depth < bits:
+                bits = bit_depth
+            lim = 1 << (bits - 1)
+            if data.size and (int(data.min()) < -lim or int(data.max()) >= lim):
+                raise ValueError(
+                    f"integer array has values outside the {bits}-bit range "
+                    f"[{-lim}, {lim - 1}] (min {data.min()}, max {data.max()})"
+                )
+            return data.astype(np.int32, copy=False), int(sr), bits, "array"
+        if not np.issubdtype(data.dtype, np.floating):
+            raise ValueError(f"unsupported array dtype {data.dtype}")
+        if bit_depth is not None:
+            return _quantize(data, bit_depth), int(sr), bit_depth, "array"
+        return data.astype(np.float32, copy=False), int(sr), 0, "array"
     path = str(src)
     info = sf.info(path)
+    if info.subtype in _FLOAT_SUBTYPES:
+        if bit_depth is not None:
+            x, sr = sf.read(path, dtype="float64", always_2d=True)
+            return _quantize(x, bit_depth), sr, bit_depth, path
+        if info.subtype == "DOUBLE":
+            raise ValueError(
+                f"{path}: 64-bit float cannot be stored exactly; pass target_bit_depth to "
+                "quantize it, or convert it to 32-bit float"
+            )
+        x, sr = sf.read(path, dtype="float32", always_2d=True)
+        return x, sr, 0, path
     bits = _SUBTYPE_BITS.get(info.subtype)
     if bits is None:
         raise ValueError(
-            f"{path}: OMAC is lossless integer PCM; subtype {info.subtype} is not supported"
+            f"{path}: OMAC stores integer PCM and 32-bit float; subtype {info.subtype} is not supported"
         )
-    dtype = "int16" if bits <= 16 else "int32"
-    x, sr = sf.read(path, dtype=dtype, always_2d=True)
     # soundfile left-justifies samples in the requested dtype.
-    x = x.astype(np.int64) >> (8 * np.dtype(dtype).itemsize - bits)
+    x, sr = sf.read(path, dtype="int32", always_2d=True)
+    if bits < 32:
+        np.right_shift(x, 32 - bits, out=x)
     return x, sr, bits, path
 
 
 def _seconds(frames: int, sr: int) -> str:
     return f"{frames:,} frames ({frames / sr:.2f} s)"
+
+
+def _tag_list(tags) -> Optional[list]:
+    if not tags:
+        return None
+    items = tags.items() if hasattr(tags, "items") else tags
+    return [(str(k), str(v)) for k, v in items]
 
 
 def omac_write(
@@ -92,8 +138,11 @@ def omac_write(
     target_bit_depth: Optional[int] = None,
     length_mismatch: str = "error",
     level: int = 5,
-    block_size: int = 4096,
+    block_size: Optional[int] = None,
     threads: int = 1,
+    ref_depth: int = 1,
+    tags=None,
+    checksum: bool = False,
 ) -> Tuple[bytes, dict]:
     """Encode one or more sources as a single OMAC entry.
 
@@ -102,9 +151,12 @@ def omac_write(
                           of them. Their channels are concatenated in order:
                           four mono WAVs make one 4-channel entry.
         item_id:          Archive id (unused here; part of the writer interface).
-        target_bit_depth: Coded bit depth. Default: the largest of the sources
-                          (16 for float arrays). Narrower sources are shifted
-                          up, which the codec stores at no cost (wasted bits).
+        target_bit_depth: Coded bit depth. Default: the largest of the sources.
+                          Narrower integer sources are shifted up, which the
+                          codec stores at no cost (wasted bits). Float sources
+                          (float arrays, 32-bit float files) are stored bit
+                          for bit as float32 unless this is given, in which
+                          case they are quantized to it.
         length_mismatch:  What to do when the sources differ in length:
                           ``"error"`` (default) raises and lists every source;
                           ``"truncate"`` cuts to the shortest; ``"pad"``
@@ -112,7 +164,18 @@ def omac_write(
                           channel's real length (``valid_frames``).
         level:            Compression level, 0 (fastest) to 8 (smallest).
         block_size:       Frames per block (the unit of random access).
+                          Default: 4096 below 32 kHz, 8192 from there up.
         threads:          Encoder threads; the output does not depend on it.
+        ref_depth:        Inter-channel prediction. 0 codes every channel on
+                          its own. 1 (default) lets a channel be predicted
+                          from one independently coded channel of the entry,
+                          which makes microphone arrays several percent
+                          smaller; reading a single channel then decodes at
+                          most two. Larger values allow chains of that length.
+        tags:             A dict (or list of pairs) of text tags stored in
+                          the entry's header.
+        checksum:         Store an MD5 of the audio (FLAC's definition), which
+                          ``omac_verify`` checks after decoding.
 
     Returns:
         (raw_bytes, metadata). ``source_frames`` lists the original length of
@@ -131,10 +194,19 @@ def omac_write(
         detail = ", ".join(f"{label}: {sr} Hz" for _, sr, _, label in loaded)
         raise ValueError(f"sources have different sample rates: {detail}")
     sr = rates.pop()
-    bits = target_bit_depth or max(b for _, _, b, _ in loaded)
-    for x, _, b, label in loaded:
-        if b > bits:
-            raise ValueError(f"{label} is {b}-bit, more than target_bit_depth={bits}")
+    is_float = [b == 0 for _, _, b, _ in loaded]
+    if any(is_float) and not all(is_float):
+        detail = ", ".join(f"{label}: {'float' if f else 'integer'}" for (_, _, _, label), f in zip(loaded, is_float))
+        raise ValueError(
+            "sources mix float and integer samples; pass target_bit_depth to store "
+            f"them all as integers ({detail})"
+        )
+    as_float = all(is_float)
+    bits = 32 if as_float else (target_bit_depth or max(b for _, _, b, _ in loaded))
+    if not as_float:
+        for x, _, b, label in loaded:
+            if b > bits:
+                raise ValueError(f"{label} is {b}-bit, more than target_bit_depth={bits}")
 
     lengths = [len(x) for x, _, _, _ in loaded]
     mismatch = len(set(lengths)) > 1
@@ -146,28 +218,36 @@ def omac_write(
         )
     frames = min(lengths) if length_mismatch == "truncate" else max(lengths)
 
-    channels: List[np.ndarray] = []
+    # One (frames, channels) array, filled source by source.
+    samples = np.zeros((frames, sum(x.shape[1] for x, _, _, _ in loaded)), np.float32 if as_float else np.int32)
     valid: List[int] = []
-    for x, _, b, _ in loaded:
-        x = x << (bits - b)
-        n = min(len(x), frames)
-        for c in range(x.shape[1]):
-            col = np.zeros(frames, dtype=np.int32)
-            col[:n] = x[:n, c]
-            channels.append(col)
-            valid.append(n)
-    samples = np.stack(channels, 1)
+    c = 0
+    for i, (x, _, b, _) in enumerate(loaded):
+        n, k = min(len(x), frames), x.shape[1]
+        if as_float or b == bits:
+            samples[:n, c : c + k] = x[:n]
+        else:
+            np.left_shift(x[:n], bits - b, out=samples[:n, c : c + k])
+        valid += [n] * k
+        c += k
+        loaded[i] = (None, None, None, None)  # release the source
 
-    raw = _omac().encode(
-        samples, sr, bits, block_size=block_size, level=level,
-        valid_frames=valid, threads=threads,
+    kwargs = dict(
+        block_size=block_size or 0, level=level, valid_frames=valid, threads=threads,
+        ref_depth=ref_depth, md5=checksum, tags=_tag_list(tags),
     )
+    if as_float:
+        raw = _omac().encode_float(samples, sr, **kwargs)
+    else:
+        raw = _omac().encode(samples, sr, bits, **kwargs)
+    block_size = _omac().read_info(raw[:FIXED_HEADER])["block_size"]
     metadata = {
         "sample_rate": sr,
         "channels": samples.shape[1],
         "samples": frames,
         "format": "omac",
         "bit_depth": bits,
+        "sample_format": "float" if as_float else "int",
         "duration": frames / sr,
         "block_size": block_size,
         # Always present: Blob builds the parquet schema from the first row.
@@ -226,6 +306,13 @@ def _load_index(fetch: Fetch, entry_size: int, key: Optional[tuple]) -> _Index:
         offsets = np.frombuffer(head, "<u8", nb + 1, idx_lo).copy()
     elif 8 * (nb + 1) <= _MAX_CACHED_INDEX:
         offsets = np.frombuffer(fetch(idx_lo, idx_hi), "<u8").copy()
+    if offsets is not None:
+        if int(offsets[-1]) != entry_size:
+            raise ValueError("OMAC entry size does not match its block index")
+        if int(offsets[0]) <= len(head):
+            # The whole header is here (the usual case): check its CRC, which
+            # covers the lengths, the index, the tags and the checksum.
+            _omac().read_header(head[: int(offsets[0])])
     entry = _Index(bytes(head[:FIXED_HEADER]), info, valid, offsets)
     if key is not None:
         with _cache_lock:
@@ -243,6 +330,8 @@ def omac_read(
     channels: Optional[Sequence[int]] = None,
     cache_key: Optional[tuple] = None,
     threads: int = 1,
+    _frames: Optional[Tuple[int, int]] = None,
+    _index: Optional["_Index"] = None,
 ) -> AudioRead:
     """Read a window of an OMAC entry through ``fetch``.
 
@@ -251,11 +340,14 @@ def omac_read(
     (plus an index read for very long entries); with ``cache_key`` the header
     and index are kept, and later windows of the entry cost the data read only.
     """
-    idx = _load_index(fetch, entry_size, cache_key)
+    idx = _index or _load_index(fetch, entry_size, cache_key)
     info = idx.info
     sr, b, n = info["sample_rate"], info["block_size"], info["num_frames"]
-    lo = 0 if start_time is None else round(start_time * sr)
-    hi = n if end_time is None else round(end_time * sr)
+    if _frames is not None:
+        lo, hi = _frames
+    else:
+        lo = 0 if start_time is None else round(start_time * sr)
+        hi = n if end_time is None else round(end_time * sr)
     lo, hi = max(0, min(lo, n)), max(0, min(hi, n))
     hi = max(hi, lo)
     sel = list(range(info["channels"])) if channels is None else [int(c) for c in channels]
@@ -279,3 +371,54 @@ def omac_read(
         array=array,
         valid_frames=[int(idx.valid_frames[c]) for c in sel],
     )
+
+
+def omac_info(raw: bytes) -> dict:
+    """Header fields of an entry, with ``tags`` (dict) and ``md5`` (hex or None).
+
+    ``raw`` needs to hold the entry up to its first block only; the header
+    CRC, which also covers the tags and the checksum, is checked.
+    """
+    return _omac().read_header(raw)
+
+
+def omac_verify(raw: bytes, threads: int = 1) -> dict:
+    """Decode a whole entry and check it.
+
+    Every block CRC is checked, and the MD5 of the decoded audio when the
+    entry was written with ``checksum=True`` (``md5_checked`` in the result).
+    Raises ``ValueError`` on any mismatch; returns the header fields.
+    """
+    return _omac().verify(raw, threads)
+
+
+def omac_stream(
+    fetch: Fetch,
+    entry_size: int,
+    chunk_frames: int = 1 << 16,
+    start_time: Optional[float] = None,
+    end_time: Optional[float] = None,
+    channels: Optional[Sequence[int]] = None,
+    cache_key: Optional[tuple] = None,
+    threads: int = 1,
+):
+    """Iterate over an entry as float32 arrays of about ``chunk_frames`` frames.
+
+    Memory stays bounded by the chunk, whatever the entry's length: each step
+    fetches and decodes only the blocks of its chunk (rounded to whole
+    blocks). Yields ``(sample_rate, array)`` in order, covering
+    ``[start_time, end_time)`` exactly once.
+    """
+    idx = _load_index(fetch, entry_size, cache_key)
+    info = idx.info
+    sr, b, n = info["sample_rate"], info["block_size"], info["num_frames"]
+    lo = 0 if start_time is None else round(start_time * sr)
+    hi = n if end_time is None else round(end_time * sr)
+    lo, hi = max(0, min(lo, n)), max(0, min(hi, n))
+    step = max(1, chunk_frames // b) * b
+    while lo < hi:
+        nxt = min(hi, (lo // b) * b + step)
+        yield sr, omac_read(
+            fetch, entry_size, lo / sr, nxt / sr, channels, cache_key, threads, _frames=(lo, nxt), _index=idx
+        ).array
+        lo = nxt

@@ -5,13 +5,16 @@
 pub mod bits;
 pub mod decode;
 pub mod encode;
+pub mod float;
 pub mod format;
 mod lpc;
+pub mod md5;
 #[cfg(feature = "python")]
 mod python;
 
-pub use decode::{decode_all, decode_range, Sample};
-pub use encode::{encode, EncoderConfig};
+pub use decode::{decode_all, decode_range, verify, Sample, Verified};
+pub use encode::{encode, encode_with, EncoderConfig, Extras};
+pub use float::{encode_f32, samples_to_f32};
 pub use format::{Header, StreamInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

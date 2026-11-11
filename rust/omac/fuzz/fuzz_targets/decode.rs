@@ -15,7 +15,11 @@ fn fix_crcs(d: &mut [u8]) {
     if d.len() < hs {
         return;
     }
-    let crc = crc32c::crc32c_append(crc32c::crc32c(&d[..32]), &d[40..hs]);
+    // The header CRC also covers the metadata area, up to the first block.
+    let io0 = info.index_offset();
+    let first = u64::from_le_bytes(d[io0..io0 + 8].try_into().unwrap()) as usize;
+    let end = if first >= hs && first <= d.len() { first } else { hs };
+    let crc = crc32c::crc32c_append(crc32c::crc32c(&d[..32]), &d[40..end]);
     d[32..36].copy_from_slice(&crc.to_le_bytes());
     let io = info.index_offset();
     for k in 0..info.num_blocks as usize {

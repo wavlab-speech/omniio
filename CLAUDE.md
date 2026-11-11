@@ -252,14 +252,34 @@ is specified in `docs/omac.md`; the codec is a Rust crate in `rust/omac/`
   before) and the first 512 KiB (`HEAD_FETCH`) of larger ones, so large
   non-OMAC entries cost two requests. 512 KiB holds the OMAC index of entries
   up to about 4.6 h at 16 kHz; longer ones cost one more request when cold.
-- No inter-channel prediction, by design: measured gains were about 2% on
-  CHiME-6 and AMI arrays, and it would make channels depend on each other.
+- Format version 2 (version 1 entries still decode). A block's channel
+  payload is split into sub-blocks, each with its own predictor, and may be
+  coded as the difference from a short filter of one earlier channel
+  (`omac_ref_depth`, default 1: reading one channel decodes at most two;
+  0 keeps every channel independent). The encoder uses a reference only where
+  it estimates a saving: several percent on compact arrays (DiPCo), nothing
+  on headsets.
+- Default block size is chosen from the sample rate (4096 frames below
+  32 kHz, 8192 above); `block_size` in the archive row is what was used.
+- Float sources (float arrays, 32-bit float files) are stored bit for bit as
+  float32 (`sample_format` in the row is `"float"`); pass `target_bit_depth`
+  to quantize instead. An integer array's dtype is its bit depth, and with
+  `target_bit_depth` it is shifted up, never reinterpreted (a narrower
+  target means "the values already fit", and is range-checked).
+- `omac_tags={...}` stores text tags and `omac_checksum=True` an MD5 of the
+  audio (FLAC's definition) in a metadata area between the block index and
+  block 0, covered by the header CRC. `omac_info(raw)` returns them,
+  `omac_verify(raw)` decodes everything and checks CRCs and MD5, and
+  `omac_stream(fetch, size, chunk_frames)` iterates an entry in bounded
+  memory. Reads check the header CRC whenever the header is in the first
+  fetch. Streaming *writes* are not supported (the index precedes the blocks).
 - `omac` is imported lazily; `tests/test_omac.py` skips without it. Build it
   with `pip install ./rust/omac` (needs a Rust toolchain >= 1.85).
-- Rust tests: `cargo test --release` in `rust/omac`, and `cargo test --test
-  mutate` in debug (corrupt input must error, never panic, and overflow checks
-  are on). `tests/fuzz_regressions/` holds inputs `cargo +nightly fuzz run
-  decode` once crashed on.
+- Rust tests: `cargo test --release` in `rust/omac`, and `cargo test` in
+  debug, where integer overflow panics (`mutate`: corrupt input must error,
+  never panic; `edge_cases`: silence, clipping, every bit depth, odd rates,
+  float; `container`: tags, MD5, verify, seeking). `tests/fuzz_regressions/`
+  holds inputs `cargo +nightly fuzz run decode` once crashed on.
 
 ## Dependencies
 
