@@ -288,6 +288,15 @@ is specified in `docs/omac.md`; the codec is a Rust crate in `rust/omac/`
   links `target/<profile>/libomac.a`, so `cargo build --features capi` in
   the same profile first; set `OMAC_TEST_FLAC=/path/to/flac` to run the FLAC
   conversion test when `flac` is not on PATH).
+- ARM: NEON kernels live next to the AVX2 ones (`lpc.rs`, `encode.rs`
+  `lpc_residual16_neon`, `decode.rs` `lpc_neon`). To test without ARM
+  hardware: `rustup target add aarch64-unknown-linux-musl`, then
+  `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=/path/to/qemu-aarch64-static
+  cargo test --release --target aarch64-unknown-linux-musl` (the linker is
+  set to `rust-lld` in `rust/omac/.cargo/config.toml`, so no cross gcc is
+  needed). `tests/golden.rs` pins the encoder's output bytes across CPUs;
+  regenerate `tests/golden.txt` with `OMAC_PRINT_GOLDEN=1` only for a
+  deliberate encoder change.
 - `omac` is imported lazily; `tests/test_omac.py` skips without it. Build it
   with `pip install ./rust/omac` (needs a Rust toolchain >= 1.85).
 - Rust tests: `cargo test --release` in `rust/omac`, and `cargo test` in

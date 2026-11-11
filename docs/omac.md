@@ -513,10 +513,18 @@ Non-normative; describes the intended reader.
   - Compression levels 0..8. Timed like libFLAC (in memory, no MD5), level 5
     encodes about 1.25x as fast as `flac -5` and level 6 about 1.9x as fast
     as `flac -8`, averaged over 14 real-audio sets.
-- Encoder and decoder use AVX2 where the CPU has it (the decoder for the
-  prediction loop, the reference filter and writing channels out). Every code path computes the
-  same integers and the same lane-wise floating-point sums, so output does
-  not depend on the CPU or the thread count.
+- Vector code. On x86-64 the encoder and decoder use AVX2 where the CPU
+  has it (detected at run time). On AArch64, where NEON is always present,
+  the integer correlation kernels, the encoder's 16-bit residual loop and
+  the decoder's 16-bit prediction loop have NEON versions; everything else
+  is portable code that the compiler vectorizes. Every path computes the
+  same integers and the same lane-wise floating-point sums, so the output
+  does not depend on the CPU, the vector path or the thread count: fixed
+  inputs encode to the same bytes on x86-64 and AArch64
+  (`tests/golden.rs`). The NEON kernels are verified for exactness under
+  emulation; their speed has not been measured on ARM hardware
+  (`OMAC_NO_SIMD=1 cargo run --release --example bench_file ...` times the
+  portable paths for comparison).
 - Standalone files: an entry on its own is an `.omac` file (suggested media
   type `audio/x-omac`). Nothing else is added around it.
 - Command-line tool (`omac`, `cargo install --path rust/omac --features cli`):
@@ -573,6 +581,11 @@ Non-normative; describes the intended reader.
   recover every whole block; 200 damaged streams (flipped bits, lost and
   inserted bytes, bursts of sync-like bytes) lose exactly the damaged block;
   tags are edited in place while the padding lasts.
+- Portability (`tests/golden.rs`): the digests of 66 encoded entries (seven
+  sample formats at every level, both float forms, a stream) are fixed in
+  `tests/golden.txt`, and must come out the same with the vector kernels on
+  and off. The whole suite also runs for `aarch64-unknown-linux-musl` under
+  qemu-user.
 - Command-line tool (`tests/cli.rs`): every WAV sample type round-trips to
   the same sample bytes through files and through pipes; FLAC input keeps
   its tags and the stored MD5 equals the one in the FLAC file; tag edits,

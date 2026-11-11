@@ -1,0 +1,5 @@
+# Cross-building the ARM port for testing under qemu-user (see CLAUDE.md):
+#   cargo test --release --target aarch64-unknown-linux-musl
+# links with the lld that ships with Rust, so no cross gcc is needed.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"

@@ -35,6 +35,7 @@ pub fn xcorr_i16<const L: usize>(a: &[i16], b: &[i16], simd: bool) -> [i64; L] {
     };
     let head = n.min(L - 1);
     scalar(&mut out, 0, head);
+    #[allow(unused_mut)]
     let mut done = head;
     #[cfg(target_arch = "x86_64")]
     if simd && n >= head + 16 {
@@ -42,9 +43,60 @@ pub fn xcorr_i16<const L: usize>(a: &[i16], b: &[i16], simd: bool) -> [i64; L] {
         // only for head <= i < done <= n and l < L <= head + 1.
         done = unsafe { xcorr_avx2::<L>(&a[..n], &b[..n], head, &mut out) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if simd && n >= head + 16 {
+        // SAFETY: NEON is part of AArch64; bounds as for the AVX2 kernel.
+        done = unsafe { xcorr_neon::<L>(&a[..n], &b[..n], head, &mut out) };
+    }
     let _ = simd;
     scalar(&mut out, done, n);
     out
+}
+
+/// One step of the NEON correlation kernels: `acc += a[0..16] * b[0..16]`
+/// lane by lane, four 16 x 16 -> 32 bit products into each lane.
+///
+/// SAFETY: 16 samples must be readable at `a` and at `b`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn mla16(acc: std::arch::aarch64::int32x4_t, a: *const i16, b: *const i16) -> std::arch::aarch64::int32x4_t {
+    use std::arch::aarch64::*;
+    unsafe {
+        let (a0, a1) = (vld1q_s16(a), vld1q_s16(a.add(8)));
+        let (b0, b1) = (vld1q_s16(b), vld1q_s16(b.add(8)));
+        let acc = vmlal_s16(acc, vget_low_s16(a0), vget_low_s16(b0));
+        let acc = vmlal_high_s16(acc, a0, b0);
+        let acc = vmlal_s16(acc, vget_low_s16(a1), vget_low_s16(b1));
+        vmlal_high_s16(acc, a1, b1)
+    }
+}
+
+/// Steps of 16 samples a 32-bit lane can take before it must be widened:
+/// four products under 2^28 each per step.
+#[cfg(target_arch = "aarch64")]
+const NEON_STEPS: usize = 2;
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn xcorr_neon<const L: usize>(a: &[i16], b: &[i16], from: usize, out: &mut [i64; L]) -> usize {
+    use std::arch::aarch64::*;
+    let n = a.len();
+    let mut i = from;
+    while i + 16 <= n {
+        let mut acc = [unsafe { vdupq_n_s32(0) }; L];
+        let mut steps = 0;
+        while steps < NEON_STEPS && i + 16 <= n {
+            for (l, acc) in acc.iter_mut().enumerate() {
+                // SAFETY: i + 16 <= n, and l < L <= from + 1 <= i + 1.
+                *acc = unsafe { mla16(*acc, a.as_ptr().add(i), b.as_ptr().add(i - l)) };
+            }
+            i += 16;
+            steps += 1;
+        }
+        for (o, acc) in out.iter_mut().zip(&acc) {
+            *o += unsafe { vaddlvq_s32(*acc) };
+        }
+    }
+    i
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -96,6 +148,12 @@ pub fn autocorr_i16_padded<const L: usize>(buf: &[i16], simd: bool) -> [i64; L] 
         unsafe { autocorr_padded_avx2::<L>(buf, &mut out) };
         return out;
     }
+    #[cfg(target_arch = "aarch64")]
+    if simd {
+        // SAFETY: NEON is part of AArch64; see `autocorr_padded_neon`.
+        unsafe { autocorr_padded_neon::<L>(buf, &mut out) };
+        return out;
+    }
     let _ = simd;
     for i in AUTOCORR_LEAD..buf.len() {
         for (l, o) in out.iter_mut().enumerate() {
@@ -143,6 +201,34 @@ unsafe fn autocorr_padded_avx2<const L: usize>(buf: &[i16], out: &mut [i64; L]) 
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+unsafe fn autocorr_padded_neon<const L: usize>(buf: &[i16], out: &mut [i64; L]) {
+    use std::arch::aarch64::*;
+    let n = buf.len();
+    let mut i = AUTOCORR_LEAD;
+    // 64-bit totals, two lanes per lag.
+    let mut total = [unsafe { vdupq_n_s64(0) }; L];
+    while i < n {
+        let mut acc = [unsafe { vdupq_n_s32(0) }; L];
+        let mut steps = 0;
+        while steps < NEON_STEPS && i < n {
+            for (l, acc) in acc.iter_mut().enumerate() {
+                // SAFETY: i + 16 <= n (the data is a multiple of 16 frames)
+                // and l < L <= AUTOCORR_LEAD + 1 <= i + 1.
+                *acc = unsafe { mla16(*acc, buf.as_ptr().add(i), buf.as_ptr().add(i - l)) };
+            }
+            i += 16;
+            steps += 1;
+        }
+        for (t, acc) in total.iter_mut().zip(&acc) {
+            *t = unsafe { vpadalq_s32(*t, *acc) };
+        }
+    }
+    for (o, t) in out.iter_mut().zip(&total) {
+        *o = unsafe { vaddvq_s64(*t) };
+    }
+}
+
 /// Exact cross-correlations of a channel with a reference around lag zero,
 /// and the channel's energy, in one pass:
 /// `out[k] = sum_i a[i] * b[i + k]` for `k` in `0..L`, `out[L] = sum_i a[i]^2`.
@@ -157,6 +243,12 @@ pub fn cross_i16_padded<const L: usize>(a: &[i16], b: &[i16], simd: bool) -> ([i
     if simd {
         // SAFETY: the caller checked for AVX2; see `cross_padded_avx2`.
         unsafe { cross_padded_avx2::<L>(a, b, &mut out, &mut energy) };
+        return (out, energy);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if simd {
+        // SAFETY: NEON is part of AArch64; see `cross_padded_neon`.
+        unsafe { cross_padded_neon::<L>(a, b, &mut out, &mut energy) };
         return (out, energy);
     }
     let _ = simd;
@@ -212,6 +304,37 @@ unsafe fn cross_padded_avx2<const L: usize>(a: &[i16], b: &[i16], out: &mut [i64
         *o = sum(*t);
     }
     *energy = sum(total_e);
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn cross_padded_neon<const L: usize>(a: &[i16], b: &[i16], out: &mut [i64; L], energy: &mut i64) {
+    use std::arch::aarch64::*;
+    let n = a.len();
+    let mut total = [unsafe { vdupq_n_s64(0) }; L];
+    let mut total_e = unsafe { vdupq_n_s64(0) };
+    let mut i = 0;
+    while i < n {
+        let mut acc = [unsafe { vdupq_n_s32(0) }; L];
+        let mut acc_e = unsafe { vdupq_n_s32(0) };
+        let mut steps = 0;
+        while steps < NEON_STEPS && i < n {
+            // SAFETY: i + 16 <= n = a.len(), and i + k + 16 <= n + L + 15 <= b.len().
+            acc_e = unsafe { mla16(acc_e, a.as_ptr().add(i), a.as_ptr().add(i)) };
+            for (k, acc) in acc.iter_mut().enumerate() {
+                *acc = unsafe { mla16(*acc, a.as_ptr().add(i), b.as_ptr().add(i + k)) };
+            }
+            i += 16;
+            steps += 1;
+        }
+        for (t, acc) in total.iter_mut().zip(&acc) {
+            *t = unsafe { vpadalq_s32(*t, *acc) };
+        }
+        total_e = unsafe { vpadalq_s32(total_e, acc_e) };
+    }
+    for (o, t) in out.iter_mut().zip(&total) {
+        *o = unsafe { vaddvq_s64(*t) };
+    }
+    *energy = unsafe { vaddvq_s64(total_e) };
 }
 
 /// Predictors of every order from a Levinson-Durbin recursion, without

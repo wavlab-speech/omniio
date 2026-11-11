@@ -16,6 +16,11 @@ fn field(name: &str, key: &str) -> u32 {
 }
 
 fn main() {
+    // OMAC_NO_SIMD=1 times the portable code paths (no AVX2 / NEON kernels).
+    if std::env::var("OMAC_NO_SIMD").is_ok() {
+        omac::encode::DISABLE_SIMD.store(true, std::sync::atomic::Ordering::Relaxed);
+        omac::decode::DISABLE_SIMD.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let args: Vec<String> = std::env::args().collect();
     let levels: Vec<u8> = args[1].split(',').map(|s| s.parse().unwrap()).collect();
     let block: u32 = args[2].parse().unwrap();

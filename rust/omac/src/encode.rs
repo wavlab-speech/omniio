@@ -307,6 +307,14 @@ fn lpc_residual<R: Res>(v: &[i32], v16: &[i16], lo: usize, hi: usize, coefs: &[i
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if narrow && v16.len() == v.len() && use_simd() {
+        if let Some(dst) = R::as_i32(&mut out[begin - start..]) {
+            // SAFETY: NEON is part of AArch64; the kernel checks its own bounds.
+            unsafe { lpc_residual16_neon(v, v16, begin, hi, coefs, shift, dst) };
+            return;
+        }
+    }
     let _ = v16;
     let mut rev = [0i32; MAX_LPC_ORDER];
     for (r, c) in rev.iter_mut().zip(coefs.iter().rev()) {
@@ -386,6 +394,53 @@ unsafe fn lpc_residual16_avx2(v: &[i32], v16: &[i16], begin: usize, hi: usize, c
             _mm256_storeu_si256(d.add(8) as *mut __m256i, _mm256_sub_epi32(x1, p1));
         }
         i += 16;
+    }
+    while i < hi {
+        dst[i - begin] = scalar(i);
+        i += 1;
+    }
+}
+
+/// `lpc_residual16_avx2` for NEON. A widening multiply-accumulate applies
+/// one tap to eight outputs, so no pairing of taps is needed: per tap one
+/// load and two instructions. The same integers.
+#[cfg(target_arch = "aarch64")]
+unsafe fn lpc_residual16_neon(v: &[i32], v16: &[i16], begin: usize, hi: usize, coefs: &[i32], shift: u32, dst: &mut [i32]) {
+    use std::arch::aarch64::*;
+    let p = coefs.len();
+    assert!(begin >= p && hi <= v.len() && v16.len() == v.len() && dst.len() >= hi - begin);
+    let scalar = |i: usize| -> i32 {
+        let mut s = 0i32;
+        for (j, &c) in coefs.iter().enumerate() {
+            s = s.wrapping_add(c.wrapping_mul(v[i - 1 - j]));
+        }
+        v[i] - (s >> shift)
+    };
+    let mut c16 = [0i16; MAX_LPC_ORDER];
+    for (a, &b) in c16.iter_mut().zip(coefs) {
+        *a = b as i16;
+    }
+    let down = unsafe { vdupq_n_s32(-(shift as i32)) };
+    let mut i = begin;
+    while i + 8 <= hi {
+        // SAFETY: tap j reads v16[i - 1 - j .. i + 7 - j]: from at least
+        // i - p >= 0 up to at most i + 6 < hi. The loads of `v` and the
+        // stores to `dst` cover [i, i + 8), inside [begin, hi).
+        unsafe {
+            let mut lo = vdupq_n_s32(0);
+            let mut up = vdupq_n_s32(0);
+            for (j, &c) in c16[..p].iter().enumerate() {
+                let x = vld1q_s16(v16.as_ptr().add(i - 1 - j));
+                lo = vmlal_n_s16(lo, vget_low_s16(x), c);
+                up = vmlal_high_n_s16(up, x, c);
+            }
+            let x0 = vld1q_s32(v.as_ptr().add(i));
+            let x1 = vld1q_s32(v.as_ptr().add(i + 4));
+            let d = dst.as_mut_ptr().add(i - begin);
+            vst1q_s32(d, vsubq_s32(x0, vshlq_s32(lo, down)));
+            vst1q_s32(d.add(4), vsubq_s32(x1, vshlq_s32(up, down)));
+        }
+        i += 8;
     }
     while i < hi {
         dst[i - begin] = scalar(i);
@@ -892,7 +947,7 @@ fn leaf_search_impl<R: Res>(
     s.finish()
 }
 
-/// Whether the AVX2 code paths are used. Only integer and lane-wise float
+/// Whether the vector kernels (AVX2, or NEON on AArch64) are used. Only integer and lane-wise float
 /// operations differ, so the output is the same either way.
 fn use_simd() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -904,7 +959,12 @@ fn use_simd() -> bool {
                 && std::is_x86_feature_detected!("lzcnt")
         }) && !DISABLE_SIMD.load(std::sync::atomic::Ordering::Relaxed)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    // NEON is part of AArch64: nothing to detect.
+    #[cfg(target_arch = "aarch64")]
+    {
+        !DISABLE_SIMD.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     false
 }
 

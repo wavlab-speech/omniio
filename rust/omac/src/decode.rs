@@ -179,6 +179,7 @@ fn predict_lpc(
     // 16-bit samples with a 32-bit sum take the `pmaddwd` kernel. Wider ones
     // take the 64-bit kernel only for long predictors: it needs two multiplies
     // per register, and below about 16 taps the scalar loop is faster.
+    #[cfg(target_arch = "x86_64")]
     if p > SCALAR_TAPS && (small || p >= WIDE_KERNEL_MIN) && have_avx2() {
         // One instance per number of history registers, so that they are registers.
         // SAFETY: AVX2 was detected.
@@ -192,6 +193,18 @@ fn predict_lpc(
                 (2, false) => lpc_avx2::<2, false>(coefs, shift, res, out, begin, lo, hi),
                 (3, false) => lpc_avx2::<3, false>(coefs, shift, res, out, begin, lo, hi),
                 (_, false) => lpc_avx2::<4, false>(coefs, shift, res, out, begin, lo, hi),
+            }
+        };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if p > NEON_SCALAR_TAPS && narrow && w_minus_1 <= 15 && !DISABLE_SIMD.load(std::sync::atomic::Ordering::Relaxed) {
+        // SAFETY: NEON is part of AArch64.
+        return unsafe {
+            match (p - NEON_SCALAR_TAPS).div_ceil(8) {
+                1 => lpc_neon::<1>(coefs, shift, res, out, begin, lo, hi),
+                2 => lpc_neon::<2>(coefs, shift, res, out, begin, lo, hi),
+                3 => lpc_neon::<3>(coefs, shift, res, out, begin, lo, hi),
+                _ => lpc_neon::<4>(coefs, shift, res, out, begin, lo, hi),
             }
         };
     }
@@ -371,6 +384,107 @@ unsafe fn lpc_avx2<const NV: usize, const NARROW: bool>(
             x2 = x1;
             x1 = v as i32;
         }
+    }
+    if bad {
+        return Err(Error::Corrupt("decoded sample out of range"));
+    }
+    Ok(())
+}
+
+/// Taps `lpc_neon` applies in scalar code: the newest samples.
+#[cfg(target_arch = "aarch64")]
+const NEON_SCALAR_TAPS: usize = 4;
+
+/// `lpc_avx2` for NEON, for 16-bit samples whose sums fit 32 bits. The four
+/// newest samples are multiplied in scalar code; older history sits in `NV`
+/// registers of eight 16-bit lanes, shifted one lane per sample with a
+/// single `ext`, and reduced with a widening multiply-accumulate and an
+/// across-vector add. Same results as the scalar loop on a valid stream; on
+/// a corrupt one both return an error.
+#[cfg(target_arch = "aarch64")]
+unsafe fn lpc_neon<const NV: usize>(
+    coefs: &[i64],
+    shift: u32,
+    res: &[i64],
+    out: &mut [i32],
+    begin: usize,
+    lo: i64,
+    hi: i64,
+) -> Result<(), Error> {
+    use std::arch::aarch64::*;
+    const T: usize = NEON_SCALAR_TAPS;
+    let p = coefs.len();
+    let n = out.len();
+    // cv[v] lane l multiplies out[i - T - 8 (v + 1) + l], that is tap T + 8 (v + 1) - l.
+    let mut cv = [unsafe { vdupq_n_s16(0) }; NV];
+    for (v, c) in cv.iter_mut().enumerate() {
+        let mut lanes = [0i16; 8];
+        for (l, lane) in lanes.iter_mut().enumerate() {
+            let tap = T + 8 * (v + 1) - l;
+            if tap <= p {
+                *lane = coefs[tap - 1] as i16;
+            }
+        }
+        *c = unsafe { vld1q_s16(lanes.as_ptr()) };
+    }
+    // The first samples, until the vector part has all its history.
+    let first = begin.max(T + 8 * NV).min(n);
+    for i in begin..first {
+        let mut s = 0i64;
+        for (j, &c) in coefs.iter().enumerate() {
+            s += c * out[i - 1 - j] as i64;
+        }
+        let v = (s >> shift).checked_add(res[i - begin]).ok_or(Error::Corrupt("residual overflow"))?;
+        out[i] = check(v, lo, hi)?;
+    }
+    if first >= n {
+        return Ok(());
+    }
+    let (c1, c2, c3, c4) = (coefs[0] as i32, coefs[1] as i32, coefs[2] as i32, coefs[3] as i32);
+    let (mut x1, mut x2, mut x3, mut x4) = (out[first - 1], out[first - 2], out[first - 3], out[first - 4]);
+    // h[v] lane l is out[i - T - 8 (v + 1) + l], narrowed (the samples fit).
+    let mut h = [unsafe { vdupq_n_s16(0) }; NV];
+    for (v, hv) in h.iter_mut().enumerate() {
+        let mut lanes = [0i16; 8];
+        let at = first - T - 8 * (v + 1);
+        for (lane, &x) in lanes.iter_mut().zip(&out[at..at + 8]) {
+            *lane = x as i16;
+        }
+        *hv = unsafe { vld1q_s16(lanes.as_ptr()) };
+    }
+    let (lo32, hi32) = (lo as i32, hi as i32);
+    let mut bad = false;
+    for (o, &r) in out[first..].iter_mut().zip(&res[first - begin..]) {
+        // SAFETY: register-only NEON operations.
+        let old = unsafe {
+            let mut acc = vmull_s16(vget_low_s16(h[0]), vget_low_s16(cv[0]));
+            acc = vmlal_high_s16(acc, h[0], cv[0]);
+            for v in 1..NV {
+                acc = vmlal_s16(acc, vget_low_s16(h[v]), vget_low_s16(cv[v]));
+                acc = vmlal_high_s16(acc, h[v], cv[v]);
+            }
+            // Shift every register down a lane; the top lane takes the
+            // sample leaving the register above (or the scalar taps).
+            let mut carry = vdupq_n_s16(x4 as i16);
+            for hv in h.iter_mut() {
+                let leaving = *hv;
+                *hv = vextq_s16::<1>(*hv, carry);
+                carry = leaving; // its lane 0 is what the next register takes
+            }
+            vaddvq_s32(acc)
+        };
+        let s = old
+            .wrapping_add(c4.wrapping_mul(x4))
+            .wrapping_add(c3.wrapping_mul(x3))
+            .wrapping_add(c2.wrapping_mul(x2))
+            .wrapping_add(c1.wrapping_mul(x1));
+        let v = (s >> shift).wrapping_add(r as i32);
+        bad |= v < lo32 || v > hi32 || r != (r as i32) as i64;
+        *o = v;
+        x4 = x3;
+        x3 = x2;
+        x2 = x1;
+        x1 = v;
     }
     if bad {
         return Err(Error::Corrupt("decoded sample out of range"));
