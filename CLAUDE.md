@@ -281,6 +281,13 @@ is specified in `docs/omac.md`; the codec is a Rust crate in `rust/omac/`
   access) and `Blob.append` stores an existing `.omac` file unchanged.
   `padding=` on `omac_write` reserves room so `omac_retag` can change tags
   by rewriting only the start of the entry.
+- Outside Python: the `omac` command-line tool (`rust/omac/src/bin/omac.rs`,
+  feature `cli`; FLAC input through the `claxon` crate) and a C API
+  (`rust/omac/include/omac.h`, `src/capi.rs`, feature `capi`). Their tests
+  need the features: `cargo test --release --features cli,capi` (the C test
+  links `target/<profile>/libomac.a`, so `cargo build --features capi` in
+  the same profile first; set `OMAC_TEST_FLAC=/path/to/flac` to run the FLAC
+  conversion test when `flac` is not on PATH).
 - `omac` is imported lazily; `tests/test_omac.py` skips without it. Build it
   with `pip install ./rust/omac` (needs a Rust toolchain >= 1.85).
 - Rust tests: `cargo test --release` in `rust/omac`, and `cargo test` in

@@ -517,6 +517,20 @@ Non-normative; describes the intended reader.
   prediction loop, the reference filter and writing channels out). Every code path computes the
   same integers and the same lane-wise floating-point sums, so output does
   not depend on the CPU or the thread count.
+- Standalone files: an entry on its own is an `.omac` file (suggested media
+  type `audio/x-omac`). Nothing else is added around it.
+- Command-line tool (`omac`, `cargo install --path rust/omac --features cli`):
+  `encode` (WAV of 8/16/24/32-bit integer or 32-bit float, or FLAC, whose
+  tags are copied and whose MD5 is checked against the decoded samples and
+  kept), `decode` (to WAV), `verify`, `info`, `tag` (in place when the
+  padding allows; 4096 bytes are reserved by default), `convert` between the
+  layouts, `recover`. With `-` it reads WAV from a pipe and writes the
+  stream layout to one, or decodes a stream as it arrives.
+- C API (`rust/omac/include/omac.h`, `cargo build --release --features capi`,
+  static or shared library): encode, windowed and per-channel decode to
+  int32 or float, info and tags, verify, retag, layout conversion, recovery,
+  and the streaming encoder and decoder. Errors are codes plus a per-thread
+  message; panics do not cross the boundary.
 - omniio integration: `_detect_format` maps `b"OMAC"` to `omac`;
   `audio_write(..., target_format="omac", length_mismatch=..., omac_ref_depth=...)`
   accepts a list of paths; `audio_read(..., channels=[...])`. Archive rows carry
@@ -559,6 +573,12 @@ Non-normative; describes the intended reader.
   recover every whole block; 200 damaged streams (flipped bits, lost and
   inserted bytes, bursts of sync-like bytes) lose exactly the damaged block;
   tags are edited in place while the padding lasts.
+- Command-line tool (`tests/cli.rs`): every WAV sample type round-trips to
+  the same sample bytes through files and through pipes; FLAC input keeps
+  its tags and the stored MD5 equals the one in the FLAC file; tag edits,
+  layout conversion, recovery and error exits.
+- C API (`tests/capi.rs`): a C99 program compiled with `-Wall -Wextra
+  -Werror -pedantic` calls every function; clean under valgrind.
 - At scale (`~/omac_bench/scale/verify_scale.py`, not part of CI): every
   lossless entry of the OMNIIO audio archives is decoded, encoded, decoded
   again and compared, then verified against its MD5.

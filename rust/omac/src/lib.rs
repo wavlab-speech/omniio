@@ -3,6 +3,8 @@
 //! in channels. The bitstream is specified in `docs/omac.md`.
 
 pub mod bits;
+#[cfg(feature = "capi")]
+pub mod capi;
 pub mod container;
 pub mod decode;
 pub mod encode;

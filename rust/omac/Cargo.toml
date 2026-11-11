@@ -8,16 +8,27 @@ description = "OMAC (Omniio Multichannel Audio Codec): lossless multichannel aud
 license = "MIT"
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib", "rlib", "staticlib"]
+
+[[bin]]
+name = "omac"
+path = "src/bin/omac.rs"
+required-features = ["cli"]
 
 [dependencies]
 crc32c = "0.6.9"
 rayon = "1.12.0"
 numpy = { version = "0.30.0", optional = true }
 pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py310"], optional = true }
+# FLAC input for the command-line tool.
+claxon = { version = "0.4.3", optional = true }
 
 [features]
 python = ["dep:pyo3", "dep:numpy"]
+# The `omac` command-line tool: cargo install --path . --features cli
+cli = ["dep:claxon"]
+# The C API (include/omac.h): cargo build --release --features capi
+capi = []
 
 [profile.release]
 lto = "fat"
