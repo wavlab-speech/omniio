@@ -1956,7 +1956,15 @@ pub struct Extras<'a> {
     /// The checksum to store instead of the MD5 of `samples` (float entries
     /// hash the float bytes).
     pub md5: Option<[u8; 16]>,
+    /// Bytes of padding to reserve after the tags (spec 3.5), so that they
+    /// can later be edited without rewriting the entry.
+    pub padding: u32,
 }
+
+/// The per-channel reference plan of one entry, kept by the streaming
+/// encoder so that later groups of blocks do not probe again.
+#[derive(Default)]
+pub(crate) struct Plan(Option<Vec<RefPlan>>, Scratch);
 
 /// `encode`, with tags and the fields float entries need.
 #[allow(clippy::too_many_arguments)]
@@ -1968,6 +1976,22 @@ pub fn encode_with(
     valid_frames: Option<&[u64]>,
     cfg: &EncoderConfig,
     extras: &Extras,
+) -> Result<Vec<u8>, Error> {
+    encode_planned(samples, channels, sample_rate, bits_per_sample, valid_frames, cfg, extras, None)
+}
+
+/// `encode_with`; with `plan`, the reference probe is skipped when the plan
+/// already holds one, and its outcome is stored there otherwise.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_planned(
+    samples: &[i32],
+    channels: usize,
+    sample_rate: u32,
+    bits_per_sample: u32,
+    valid_frames: Option<&[u64]>,
+    cfg: &EncoderConfig,
+    extras: &Extras,
+    plan: Option<&mut Plan>,
 ) -> Result<Vec<u8>, Error> {
     if channels == 0 || samples.len() % channels != 0 {
         return Err(Error::Invalid("samples length is not a multiple of channels".into()));
@@ -2015,13 +2039,21 @@ pub fn encode_with(
     // that won, not every nearby channel. Decided from the samples alone, so
     // the output still does not depend on threads.
     let mut use_ref: Vec<RefPlan> = Vec::new();
-    if cfg.ref_depth > 0 && channels > 1 && !chunks.is_empty() {
-        let mut s = Scratch::default();
+    // The caller's work buffers, when it keeps them between calls.
+    let mut own = Plan::default();
+    let keep = plan.is_some();
+    let plan = plan.unwrap_or(&mut own);
+    let known = if keep { plan.0.clone() } else { None };
+    let probe = known.is_none();
+    if let Some(k) = known {
+        use_ref = k;
+    } else if cfg.ref_depth > 0 && channels > 1 && !chunks.is_empty() {
+        let s = &mut plan.1;
         let mut votes = vec![Votes::default(); channels];
         let step = chunks.len().div_ceil(PROBE_BLOCKS).max(1);
         let mut probed = 0;
         for chunk in chunks.iter().step_by(step) {
-            probe_references(chunk, channels, bits_per_sample, &prm, cfg.ref_depth, &mut s, &mut votes);
+            probe_references(chunk, channels, bits_per_sample, &prm, cfg.ref_depth, s, &mut votes);
             probed += 1;
         }
         use_ref = votes
@@ -2038,6 +2070,9 @@ pub fn encode_with(
             })
             .collect();
     }
+    if probe && keep {
+        plan.0 = Some(use_ref.clone());
+    }
     let use_ref = &use_ref[..];
     // Header, channel lengths and index, then the metadata area, then blocks.
     let md5 = match (extras.md5, cfg.md5) {
@@ -2045,7 +2080,8 @@ pub fn encode_with(
         (None, true) => Some(crate::md5::of_samples(samples, bits_per_sample)),
         (None, false) => None,
     };
-    let meta = write_metadata(extras.tags, md5)?;
+    let mut meta = write_metadata(extras.tags, md5)?;
+    crate::container::push_padding(&mut meta, extras.padding as usize);
     let hs = info.header_size() + meta.len();
     let mut out;
     let mut sizes = Vec::with_capacity(chunks.len());
@@ -2053,10 +2089,10 @@ pub fn encode_with(
         // Blocks are appended straight to the entry, after room for the header.
         out = Vec::with_capacity(hs + samples.len() * bits_per_sample as usize / 14 + 4096);
         out.resize(hs, 0);
-        let mut s = Scratch::default();
+        let s = &mut plan.1;
         for c in &chunks {
             let before = out.len();
-            encode_block(c, channels, bits_per_sample, &prm, cfg.ref_depth, use_ref, &mut s, &mut out);
+            encode_block(c, channels, bits_per_sample, &prm, cfg.ref_depth, use_ref, s, &mut out);
             sizes.push(out.len() - before);
         }
     } else {

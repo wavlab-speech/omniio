@@ -143,6 +143,7 @@ def omac_write(
     ref_depth: int = 1,
     tags=None,
     checksum: bool = False,
+    padding: int = 0,
 ) -> Tuple[bytes, dict]:
     """Encode one or more sources as a single OMAC entry.
 
@@ -176,6 +177,9 @@ def omac_write(
                           the entry's header.
         checksum:         Store an MD5 of the audio (FLAC's definition), which
                           ``omac_verify`` checks after decoding.
+        padding:          Bytes to reserve after the tags, so that
+                          ``omac_retag`` can change them without rewriting
+                          the entry.
 
     Returns:
         (raw_bytes, metadata). ``source_frames`` lists the original length of
@@ -234,7 +238,7 @@ def omac_write(
 
     kwargs = dict(
         block_size=block_size or 0, level=level, valid_frames=valid, threads=threads,
-        ref_depth=ref_depth, md5=checksum, tags=_tag_list(tags),
+        ref_depth=ref_depth, md5=checksum, tags=_tag_list(tags), padding=padding,
     )
     if as_float:
         raw = _omac().encode_float(samples, sr, **kwargs)
@@ -295,6 +299,22 @@ def _load_index(fetch: Fetch, entry_size: int, key: Optional[tuple]) -> _Index:
                 return _index_cache[key]
     head = fetch(0, min(entry_size, HEAD_FETCH))
     info = _omac().read_info(head[:FIXED_HEADER])
+    if info["stream"]:
+        # Stream layout: the index is a trailer (or, for an entry that was
+        # never finished, has to be rebuilt from the frames), so the entry
+        # is read whole once; its index is cached like any other.
+        whole = head if len(head) >= entry_size else fetch(0, entry_size)
+        h = _omac().read_header(whole)
+        entry = _Index(
+            bytes(h["fixed"]), _omac().read_info(h["fixed"]),
+            np.asarray(h["valid_frames"], dtype="<u8"), np.asarray(h["block_offsets"], dtype="<u8"),
+        )
+        if key is not None:
+            with _cache_lock:
+                _index_cache[key] = entry
+                while len(_index_cache) > _CACHE_ENTRIES:
+                    _index_cache.popitem(last=False)
+        return entry
     c, nb = info["channels"], info["num_blocks"]
     idx_lo = FIXED_HEADER + 8 * c
     idx_hi = idx_lo + 8 * (nb + 1)
@@ -380,6 +400,36 @@ def omac_info(raw: bytes) -> dict:
     CRC, which also covers the tags and the checksum, is checked.
     """
     return _omac().read_header(raw)
+
+
+def omac_passthrough(path: str) -> Tuple[bytes, dict]:
+    """An existing ``.omac`` file as an archive entry: its bytes, unchanged,
+    and the row ``omac_write`` would have returned for it."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    h = _omac().read_header(raw)  # checks the header CRC
+    return raw, {
+        "sample_rate": h["sample_rate"],
+        "channels": h["channels"],
+        "samples": h["num_frames"],
+        "format": "omac",
+        "bit_depth": h["bits_per_sample"],
+        "sample_format": h["sample_format"],
+        "duration": h["num_frames"] / h["sample_rate"],
+        "block_size": h["block_size"],
+        "source_frames": [int(v) for v in h["valid_frames"]],
+    }
+
+
+def omac_retag(raw: bytes, tags) -> Tuple[bool, bytes]:
+    """Replace the tags of an entry; audio and checksum are kept.
+
+    Returns ``(in_place, data)``. When the new tags fit in the room the old
+    ones and the padding had, ``in_place`` is True and ``data`` is only the
+    new start of the entry: write it over the first ``len(data)`` bytes and
+    leave the rest alone. Otherwise ``data`` is the whole rewritten entry.
+    """
+    return _omac().retag(raw, _tag_list(tags) or [])
 
 
 def omac_verify(raw: bytes, threads: int = 1) -> dict:

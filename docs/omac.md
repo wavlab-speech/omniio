@@ -40,7 +40,7 @@ Non-goals:
   (7 microphones each) and 0.9% on CHiME-6 Kinects, and nothing on headsets,
   close-talk microphones or the EasyCom glasses array, where the encoder
   does not use it.
-- Lossy coding, 64-bit float samples, streaming (append-only) writes.
+- Lossy coding, 64-bit float samples.
 - Structured container metadata (channel names, geometry, cue sheets,
   pictures). Free-form text tags are supported (3.5); anything richer lives
   in the archive's `metadata.parquet`.
@@ -82,7 +82,7 @@ Non-goals:
 |-------:|-----:|-------------------|------------------------------------------------|
 | 0      | 4    | `magic`           | `b"OMAC"`                                      |
 | 4      | 2    | `version`         | `2` (or `1`, section 5.6)                      |
-| 6      | 2    | `flags`           | bit 0 `PADDED` (3.2); other bits 0             |
+| 6      | 2    | `flags`           | bit 0 `PADDED` (3.2), bit 1 `STREAM` (3.6); other bits 0 |
 | 8      | 2    | `channels`        | 1..65535                                       |
 | 10     | 1    | `bits_per_sample` | 4..32                                          |
 | 11     | 1    | `sample_format`   | 0 integer, 1 or 2 float (3.4); 0 in version 1  |
@@ -155,9 +155,93 @@ know. A type appears at most once.
 |----------|-------------------------------------------------------------------------|
 | `"TAGS"` | `count: u32`, then per tag `key_len: u16, key, value_len: u32, value`; keys and values are UTF-8. Keys may repeat; order is kept. |
 | `"MD5 "` | 16 bytes: the MD5 of the entry's audio (section 6).                      |
+| `"PAD "` | Any bytes, written as zeros: room for the tags to grow.                  |
+
+**Editing tags.** Tags are replaced without touching the audio. When the
+new `TAGS` chunk fits in the room the old one and `PAD ` had, only the bytes
+before block 0 are rewritten (with `PAD ` resized and `header_crc`
+recomputed) and no offset changes. Otherwise the area changes size, every
+block offset moves by the difference, and the entry is rewritten once; the
+padding keeps its size so the next edit is in place. A remainder of 1 to 7
+bytes cannot hold a chunk, so such an edit also rewrites.
 
 An entry without tags or checksum has no metadata bytes and is byte-identical
 to what an encoder without this section writes.
+
+### 3.6 Stream layout
+
+An indexed entry (3.1 to 3.5) needs its length and every block's size before
+its first byte can be written. The stream layout is for writers that have
+neither, such as a recorder or a pipe, and for readers that cannot seek. It
+holds the same blocks, bit for bit, in a different frame:
+
+```
++--------------------------------+  0
+| fixed header (40 bytes)        |  STREAM set; num_blocks = num_frames = 0
++--------------------------------+  40
+| meta_len: u32                  |
+| metadata chunks (meta_len)     |  as 3.5
++--------------------------------+  44 + meta_len
+| frame 0: frame header, block 0 |
+| frame 1: frame header, block 1 |
+| ...                            |
++--------------------------------+
+| trailer                        |
++--------------------------------+
+```
+
+`header_crc` covers bytes `[0, 32)` and `[40, 44 + meta_len)`. `PADDED`
+is not allowed with `STREAM`: every channel has `num_frames` frames.
+
+**Frame header**, 14 bytes before each block:
+
+| Offset | Size | Field    |                                                         |
+|-------:|-----:|----------|---------------------------------------------------------|
+| 0      | 2    | `sync`   | `FF 4D`                                                 |
+| 2      | 2    | `check`  | low 16 bits of the CRC-32C of bytes `[4, 14)`           |
+| 4      | 4    | `size`   | bytes of the block that follows                         |
+| 8      | 4    | `number` | block number, from 0                                    |
+| 12     | 2    | `frames` | frames in the block, minus 1                            |
+
+Every block has `B` frames except the last. The block is exactly a block of
+section 4, CRC first.
+
+**Trailer**:
+
+| Size        | Field          |                                                    |
+|------------:|----------------|----------------------------------------------------|
+| 4           | magic          | `"OMtr"`                                           |
+| 8           | `num_frames`   |                                                    |
+| 4           | `num_blocks`   | `ceil(num_frames / B)`                             |
+| 8 x (NB+1)  | `block_offset` | offset of each frame header; the last is the trailer's own offset |
+| 4           | `meta_len`     |                                                    |
+| `meta_len`  | chunks         | as 3.5; the encoder puts `"MD5 "` here             |
+| 4           | `trailer_crc`  | CRC-32C of the trailer up to here                  |
+| 4           | `trailer_size` | bytes of the whole trailer                         |
+| 4           | end magic      | `"OMen"`                                           |
+
+Reading:
+
+- **With random access**: the last 8 bytes give the trailer; from there the
+  entry is read like an indexed one (block `k` is at `block_offset[k] + 14`).
+- **Without**: frames are decoded as they arrive. A frame is accepted when
+  its `check`, its block CRC and its `number` (not lower than expected) hold.
+- **Unfinished entries** (the writer is still running, or died): there is no
+  trailer. A reader walks the frames; the entry ends at the last whole one.
+- **Damage**: a reader that finds something other than a valid frame where
+  one should start searches forward for `sync` and accepts the first
+  candidate that passes the three checks. Blocks skipped that way are known
+  from `number` and are output as silence, so later audio keeps its time. A
+  jump of more than 4096 blocks is treated as damage, not as a gap.
+
+The two layouts convert into each other by moving bytes, with no recoding
+(`to_indexed`, `to_stream`), and converting there and back gives the
+original bytes. The stream layout costs 14 bytes per block where the indexed
+one costs 8, and keeps the index as well: 0.01% (wide entries) to 0.35%
+(mono at 16 kHz) larger on real audio.
+
+A streaming encoder cannot know whether float input is scaled integers
+(3.4), so float streams use the bit-pattern form.
 
 ## 4. Block layout
 
@@ -390,11 +474,11 @@ Non-normative; describes the intended reader.
   in bounded memory by walking the index and fetching a few blocks at a time
   (`omac_stream` in omniio). Each block is self-contained and carries its own
   CRC, so damage costs one block, not the rest of the entry.
-- **Streaming writes are not supported.** The header holds `num_frames` and
-  the index precedes the blocks, so an encoder needs the whole entry (or at
-  least its length and all coded blocks) before it can write the first byte.
-  That suits archives, where entries are written once from complete files; a
-  live-capture layout (index as a trailer) is listed in section 11.
+- **Streaming writes** use the stream layout (3.6): `StreamEncoder` returns
+  finished frames as samples are pushed, holding back at most a group of
+  blocks (2^17 samples by default, one block if asked). omniio reads such an
+  entry whole on first access, since its index is at the end; archives that
+  want one-request windows convert it with `to_indexed` first.
 
 ## 9. Reference implementation
 
@@ -468,6 +552,13 @@ Non-normative; describes the intended reader.
   FLAC's for the same audio (checked against `metaflac` in the Python tests);
   `verify` reports a wrong MD5 under valid CRCs; unknown chunk types are
   skipped; windows are decoded from only the bytes of their blocks.
+- Stream layout (`tests/stream.rs`): entries written in pieces of random
+  size decode through the trailer, through the push decoder and after
+  conversion; with one group spanning the entry the result converts to the
+  very bytes the indexed encoder writes; streams cut at 300 random bytes
+  recover every whole block; 200 damaged streams (flipped bits, lost and
+  inserted bytes, bursts of sync-like bytes) lose exactly the damaged block;
+  tags are edited in place while the padding lasts.
 - At scale (`~/omac_bench/scale/verify_scale.py`, not part of CI): every
   lossless entry of the OMNIIO audio archives is decoded, encoded, decoded
   again and compared, then verified against its MD5.
@@ -484,10 +575,6 @@ Non-normative; describes the intended reader.
   delay saved nothing: in reverberant rooms the microphones are only
   coherent at low frequencies, which each channel's own predictor already
   covers. The reference encoder searches for one from level 7 up.
-- Streaming writes for live capture: a variant with `num_frames` unknown in
-  the header and the index written after the last block, located from the
-  end of the entry. Not needed for archives; it would let a recorder write
-  without buffering the entry.
 - A residual coder finer than Rice (table-driven ANS): estimated 0.2-1.6%.
 - Packaging: a separate optional wheel (proposed above) versus building
   omniio itself with maturin.

@@ -445,3 +445,87 @@ def test_stream_reads_in_bounded_chunks():
     parts = [a for _, a in omac_stream(fetch, len(raw), 3000, start_time=0.7, end_time=3.1, channels=[1])]
     assert np.array_equal(np.concatenate(parts)[:, 0], want[round(0.7 * SR) : round(3.1 * SR), 1])
     assert list(omac_stream(fetch, len(raw), start_time=2.0, end_time=2.0)) == []
+
+
+def test_stream_layout_and_recovery(tmp_path):
+    """Written piece by piece, read back by omniio, pushed through, cut, and converted."""
+    from omniio.audio.omac import omac_info, omac_verify
+    from omniio.audio.read import audio_read_bytes
+
+    x = np.stack([_speechlike(SR * 6, s) for s in range(3)], 1).astype(np.int32)
+    want = x.astype(np.float32) / 32768
+    enc = omac.StreamEncoder(3, SR, 16, block_size=1024, md5=True, tags=[("TITLE", "live")], group_blocks=2)
+    parts = [enc.head()] + [enc.push(x[i : i + 3777]) for i in range(0, len(x), 3777)] + [enc.finish()]
+    s = b"".join(parts)
+    with pytest.raises(ValueError, match="finished"):
+        enc.push(x[:10])
+
+    info = omac_info(s)
+    assert info["stream"] and info["num_frames"] == len(x) and info["tags"] == {"TITLE": "live"}
+    assert omac_verify(s)["md5_checked"]
+    assert np.array_equal(audio_read_bytes(s).array, want)
+    w = audio_read_bytes(s, 1.25, 4.5, channels=[2, 0])
+    assert np.array_equal(w.array, want[round(1.25 * SR) : round(4.5 * SR)][:, [2, 0]])
+
+    # Through a Blob, like any other audio file.
+    p = tmp_path / "live.omac"
+    p.write_bytes(s)
+    blob = Blob(archive_dir=str(tmp_path / "arch"), modality="audio")
+    blob.append(items=[str(p)], ids=["live"], num_workers=0, progress=False)
+    assert np.array_equal(_read(_row(blob), start_time=2.0, end_time=3.0).array, want[2 * SR : 3 * SR])
+
+    # Without seeking, in arbitrary pieces.
+    dec, got = omac.StreamDecoder(), []
+    assert dec.info is None
+    for i in range(0, len(s), 5000):
+        got.append(dec.push(s[i : i + 5000], dtype="int32"))
+    assert dec.finished and dec.lost_blocks == 0 and dec.info["channels"] == 3
+    assert np.array_equal(np.concatenate([g for g in got if g.shape[1]]), x)
+
+    # The indexed form is the same blocks with the index in front.
+    ix = omac.to_indexed(s)
+    assert not omac_info(ix)["stream"] and omac_info(ix)["md5"] == info["md5"]
+    assert np.array_equal(audio_read_bytes(ix).array, want) and omac.to_stream(ix) == s
+
+    # A recording that was cut off: whole blocks survive.
+    cut = s[: len(s) * 2 // 3]
+    fixed, report = omac.recover(cut)
+    n = omac_info(fixed)["num_frames"]
+    assert 0 < n < len(x) and n % 1024 == 0 and report == {"blocks": n // 1024, "lost_blocks": 0, "had_trailer": False}
+    assert np.array_equal(audio_read_bytes(fixed).array, want[:n])
+    # ...and one damaged in the middle: that block is silence, the rest intact.
+    bad = bytearray(s)
+    offs = info["block_offsets"]
+    bad[offs[5] + 40] ^= 0xFF
+    fixed, report = omac.recover(bytes(bad))
+    y = audio_read_bytes(fixed).array
+    assert report["lost_blocks"] == 1 and not y[5 * 1024 : 6 * 1024].any()
+    assert np.array_equal(y[: 5 * 1024], want[: 5 * 1024]) and np.array_equal(y[6 * 1024 :], want[6 * 1024 :])
+    with pytest.raises(ValueError):
+        audio_read_bytes(bytes(bad))
+
+
+def test_retag_in_place(tmp_path):
+    from omniio.audio.omac import omac_info, omac_retag, omac_verify
+    from omniio.audio.read import audio_read_bytes
+
+    x = np.stack([_speechlike(SR * 2, s) for s in range(2)], 1)
+    raw, _ = audio_write((x, SR), "a", target_format="omac", omac_tags={"TITLE": "old"}, omac_checksum=True)
+    in_place, new = omac_retag(raw, {"TITLE": "a much longer title than before", "ARTIST": "someone"})
+    assert not in_place  # no padding was reserved
+
+    from omniio.audio.omac import omac_write
+    raw, _ = omac_write((x, SR), "a", tags={"TITLE": "old"}, checksum=True, padding=512)
+    first = omac_info(raw)["block_offsets"][0]
+    in_place, head = omac_retag(raw, {"TITLE": "a much longer title than before", "ARTIST": "someone"})
+    assert in_place and len(head) == first
+    # Only the start of the file is written.
+    p = tmp_path / "a.omac"
+    p.write_bytes(raw)
+    with open(p, "r+b") as f:
+        f.write(head)
+    new = p.read_bytes()
+    assert new[first:] == raw[first:]
+    info = omac_verify(new)
+    assert info["md5_checked"] and info["tags"] == {"TITLE": "a much longer title than before", "ARTIST": "someone"}
+    assert np.array_equal(audio_read_bytes(new).array, x.astype(np.float32) / 32768)

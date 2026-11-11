@@ -5,7 +5,8 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use omac::{decode_all, decode_range, encode, EncoderConfig, Header, StreamInfo};
+use omac::container::fix_crcs;
+use omac::{decode_all, decode_range, encode, EncoderConfig, Header};
 
 struct Rng(u64);
 impl Rng {
@@ -18,35 +19,6 @@ impl Rng {
     fn below(&mut self, n: usize) -> usize {
         (self.next() % n.max(1) as u64) as usize
     }
-}
-
-fn u32_at(d: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes(d[i..i + 4].try_into().unwrap())
-}
-
-/// Recompute header and block CRCs wherever the structure is still readable.
-fn fix_crcs(d: &mut [u8]) {
-    let Ok(info) = StreamInfo::parse(d) else { return };
-    let hs = info.header_size();
-    if d.len() < hs {
-        return;
-    }
-    // The header CRC also covers the metadata area, up to the first block.
-    let io0 = info.index_offset();
-    let first = u64::from_le_bytes(d[io0..io0 + 8].try_into().unwrap()) as usize;
-    let end = if first >= hs && first <= d.len() { first } else { hs };
-    let crc = crc32c::crc32c_append(crc32c::crc32c(&d[..32]), &d[40..end]);
-    d[32..36].copy_from_slice(&crc.to_le_bytes());
-    let io = info.index_offset();
-    for k in 0..info.num_blocks as usize {
-        let a = u64::from_le_bytes(d[io + 8 * k..io + 8 * k + 8].try_into().unwrap()) as usize;
-        let z = u64::from_le_bytes(d[io + 8 * k + 8..io + 8 * k + 16].try_into().unwrap()) as usize;
-        if a.checked_add(4).is_some_and(|a4| a4 <= z) && z <= d.len() {
-            let c = crc32c::crc32c(&d[a + 4..z]);
-            d[a..a + 4].copy_from_slice(&c.to_le_bytes());
-        }
-    }
-    let _ = u32_at; // keep helper for debugging
 }
 
 fn entries() -> Vec<Vec<u8>> {
@@ -75,6 +47,28 @@ fn entries() -> Vec<Vec<u8>> {
     out.push(omac::encode_f32(&f, 2, 44100, None, &cfg, &tags).unwrap());
     let f: Vec<f32> = (0..400).map(|i| ((i as f32) * 0.37).sin() * 0.9).collect();
     out.push(omac::encode_f32(&f, 1, 48000, None, &cfg, &tags).unwrap());
+    // Stream-layout entries: frame headers, a trailer, padding.
+    for (ch, float) in [(2usize, false), (1, true)] {
+        let cfg = EncoderConfig { block_size: 128, md5: true, ..Default::default() };
+        let mut enc = if float {
+            omac::StreamEncoder::new_f32(ch, 44100, &cfg, &tags, 40).unwrap()
+        } else {
+            omac::StreamEncoder::new(ch, 44100, 16, &cfg, &tags, 40).unwrap()
+        };
+        enc.set_group_blocks(2);
+        let mut d = enc.head().to_vec();
+        for _ in 0..5 {
+            if float {
+                let f: Vec<f32> = (0..300 * ch).map(|i| ((i as f32) * 0.37).sin() * 0.9).collect();
+                d.extend(enc.push_f32(&f).unwrap());
+            } else {
+                let x: Vec<i32> = (0..300 * ch).map(|_| (rng.next() % 4001) as i32 - 2000).collect();
+                d.extend(enc.push(&x).unwrap());
+            }
+        }
+        d.extend(enc.finish().unwrap());
+        out.push(d);
+    }
     // Correlated channels and changing content, so that reference filters
     // and sub-block trees are present to be damaged.
     let mut y = 0i64;
@@ -152,6 +146,18 @@ fn mutated_entries_never_panic() {
                     let mut out = vec![0f32; (n as usize).min(1 << 20)];
                     let hi = (out.len() as u64).min(n);
                     let _ = decode_range(&h.info, &d[start..], &h.block_offsets, 0, &[0], 0, hi, verify, 1, &mut out[..hi as usize]);
+                }
+            }
+            // Everything else that reads an entry.
+            let _ = omac::verify(&d, 1);
+            let _ = omac::recover(&d);
+            let _ = omac::to_indexed(&d);
+            let _ = omac::to_stream(&d);
+            let _ = omac::retag(&d, &[("k".to_string(), "v".repeat(it % 300))]);
+            let mut dec = omac::StreamDecoder::new();
+            for piece in d.chunks(1 + it % 500) {
+                if dec.push(piece).is_err() {
+                    break;
                 }
             }
             ok

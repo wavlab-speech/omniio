@@ -964,7 +964,8 @@ pub fn decode_range<T: Sample>(
     let mut rest = out;
     for k in k0..=k1 {
         let i = (k - first_block) as usize;
-        let (a, z) = (offsets[i], offsets[i + 1]);
+        // In the stream layout a frame header precedes the block.
+        let (a, z) = (offsets[i].saturating_add(info.block_prefix() as u64), offsets[i + 1]);
         if a < base || z < a || z - base > data.len() as u64 {
             return Err(Error::Invalid("block offsets outside the data".into()));
         }
@@ -997,7 +998,9 @@ pub fn decode_range<T: Sample>(
 pub fn decode_all(data: &[u8], verify: bool, threads: usize) -> Result<(Header, Vec<i32>), Error> {
     let h = Header::parse(data)?;
     let info = h.info;
-    if *h.block_offsets.last().unwrap() != data.len() as u64 {
+    let end = *h.block_offsets.last().unwrap();
+    // A stream-layout entry continues after its last block (the trailer).
+    if end != data.len() as u64 && !(info.is_stream() && end < data.len() as u64) {
         return Err(Error::Invalid("entry size does not match the block index".into()));
     }
     let c = info.channels as usize;

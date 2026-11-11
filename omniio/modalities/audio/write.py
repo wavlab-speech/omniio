@@ -148,6 +148,14 @@ def audio_write(
         )
     if isinstance(audio_path, list):
         raise ValueError("a list of audio sources needs target_format='omac'")
+    # An .omac file is stored as it is: it is already an entry.
+    if isinstance(audio_path, (str, Path)) and target_format is None:
+        with open(audio_path, "rb") as f:
+            magic = f.read(4)
+        if magic == b"OMAC":
+            from omniio.modalities.audio.omac import omac_passthrough
+
+            return omac_passthrough(str(audio_path))
 
     # --- Handle in-memory (array, sample_rate) input -----------------
     if isinstance(audio_path, tuple):

@@ -272,7 +272,15 @@ is specified in `docs/omac.md`; the codec is a Rust crate in `rust/omac/`
   `omac_verify(raw)` decodes everything and checks CRCs and MD5, and
   `omac_stream(fetch, size, chunk_frames)` iterates an entry in bounded
   memory. Reads check the header CRC whenever the header is in the first
-  fetch. Streaming *writes* are not supported (the index precedes the blocks).
+  fetch.
+- Stream layout (spec 3.6, `rust/omac/src/stream.rs`): `omac.StreamEncoder`
+  writes an entry piece by piece (frame headers with sync codes, index as a
+  trailer), `omac.StreamDecoder` reads one without seeking, `omac.recover`
+  salvages a cut or damaged one, `omac.to_indexed` / `to_stream` convert
+  without recoding. omniio reads stream entries (whole entry on first
+  access) and `Blob.append` stores an existing `.omac` file unchanged.
+  `padding=` on `omac_write` reserves room so `omac_retag` can change tags
+  by rewriting only the start of the entry.
 - `omac` is imported lazily; `tests/test_omac.py` skips without it. Build it
   with `pip install ./rust/omac` (needs a Rust toolchain >= 1.85).
 - Rust tests: `cargo test --release` in `rust/omac`, and `cargo test` in

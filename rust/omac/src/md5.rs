@@ -102,36 +102,49 @@ impl Md5 {
     }
 }
 
+impl Md5 {
+    /// Add integer samples the way FLAC hashes them: interleaved, each
+    /// little-endian in `ceil(bits_per_sample / 8)` bytes.
+    pub fn update_samples(&mut self, samples: &[i32], bits_per_sample: u32) {
+        let width = bits_per_sample.div_ceil(8) as usize;
+        let mut buf = [0u8; 4 * 1024];
+        for chunk in samples.chunks(1024) {
+            let n = chunk.len() * width;
+            // Fixed widths, so each loop is a plain narrowing copy.
+            match width {
+                1 => buf.iter_mut().zip(chunk).for_each(|(b, &v)| *b = v as u8),
+                2 => buf.chunks_exact_mut(2).zip(chunk).for_each(|(b, &v)| b.copy_from_slice(&(v as i16).to_le_bytes())),
+                3 => buf.chunks_exact_mut(3).zip(chunk).for_each(|(b, &v)| b.copy_from_slice(&v.to_le_bytes()[..3])),
+                _ => buf.chunks_exact_mut(4).zip(chunk).for_each(|(b, &v)| b.copy_from_slice(&v.to_le_bytes())),
+            }
+            self.update(&buf[..n]);
+        }
+    }
+
+    /// Add 32-bit float samples: their little-endian bytes.
+    pub fn update_f32(&mut self, samples: &[f32]) {
+        let mut buf = [0u8; 4 * 1024];
+        for chunk in samples.chunks(1024) {
+            for (b, v) in buf.chunks_exact_mut(4).zip(chunk) {
+                b.copy_from_slice(&v.to_le_bytes());
+            }
+            self.update(&buf[..4 * chunk.len()]);
+        }
+    }
+}
+
 /// MD5 of integer samples the way FLAC defines it: interleaved, each sample
 /// little-endian in `ceil(bits_per_sample / 8)` bytes.
 pub fn of_samples(samples: &[i32], bits_per_sample: u32) -> [u8; 16] {
-    let width = bits_per_sample.div_ceil(8) as usize;
     let mut h = Md5::default();
-    let mut buf = [0u8; 4 * 1024];
-    for chunk in samples.chunks(1024) {
-        let n = chunk.len() * width;
-        // Fixed widths, so each loop is a plain narrowing copy.
-        match width {
-            1 => buf.iter_mut().zip(chunk).for_each(|(b, &v)| *b = v as u8),
-            2 => buf.chunks_exact_mut(2).zip(chunk).for_each(|(b, &v)| b.copy_from_slice(&(v as i16).to_le_bytes())),
-            3 => buf.chunks_exact_mut(3).zip(chunk).for_each(|(b, &v)| b.copy_from_slice(&v.to_le_bytes()[..3])),
-            _ => buf.chunks_exact_mut(4).zip(chunk).for_each(|(b, &v)| b.copy_from_slice(&v.to_le_bytes())),
-        }
-        h.update(&buf[..n]);
-    }
+    h.update_samples(samples, bits_per_sample);
     h.finish()
 }
 
 /// MD5 of 32-bit float samples: their little-endian bytes, interleaved.
 pub fn of_f32(samples: &[f32]) -> [u8; 16] {
     let mut h = Md5::default();
-    let mut buf = [0u8; 4 * 1024];
-    for chunk in samples.chunks(1024) {
-        for (b, v) in buf.chunks_exact_mut(4).zip(chunk) {
-            b.copy_from_slice(&v.to_le_bytes());
-        }
-        h.update(&buf[..4 * chunk.len()]);
-    }
+    h.update_f32(samples);
     h.finish()
 }
 

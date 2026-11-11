@@ -100,9 +100,22 @@ pub fn encode_f32(
     cfg: &EncoderConfig,
     tags: &[(String, String)],
 ) -> Result<Vec<u8>, Error> {
+    encode_f32_with(samples, channels, sample_rate, valid_frames, cfg, tags, 0)
+}
+
+/// `encode_f32`, reserving `padding` bytes after the tags.
+pub fn encode_f32_with(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    valid_frames: Option<&[u64]>,
+    cfg: &EncoderConfig,
+    tags: &[(String, String)],
+    padding: u32,
+) -> Result<Vec<u8>, Error> {
     let (ints, bps, format, exp) = to_integers(samples);
     let md5 = cfg.md5.then(|| crate::md5::of_f32(samples));
-    let extras = Extras { tags, float: Some((format, exp)), md5 };
+    let extras = Extras { tags, float: Some((format, exp)), md5, padding };
     encode_with(&ints, channels, sample_rate, bps, valid_frames, cfg, &extras)
 }
 

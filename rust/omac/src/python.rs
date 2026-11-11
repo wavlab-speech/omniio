@@ -33,7 +33,7 @@ fn tag_list(tags: Option<Vec<(String, String)>>) -> Vec<(String, String)> {
 /// independent; 1: reading one channel decodes at most two). `md5` stores an
 /// MD5 of the audio, defined as FLAC's; `tags` is a list of (key, value).
 #[pyfunction]
-#[pyo3(signature = (samples, sample_rate, bits_per_sample, block_size=0, level=5, valid_frames=None, threads=1, ref_depth=1, md5=false, tags=None))]
+#[pyo3(signature = (samples, sample_rate, bits_per_sample, block_size=0, level=5, valid_frames=None, threads=1, ref_depth=1, md5=false, tags=None, padding=0))]
 #[allow(clippy::too_many_arguments)]
 fn encode<'py>(
     py: Python<'py>,
@@ -47,6 +47,7 @@ fn encode<'py>(
     ref_depth: u8,
     md5: bool,
     tags: Option<Vec<(String, String)>>,
+    padding: u32,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let channels = samples.shape()[1];
     let owned;
@@ -59,7 +60,7 @@ fn encode<'py>(
     };
     let cfg = config(sample_rate, block_size, level, threads, ref_depth, md5);
     let tags = tag_list(tags);
-    let extras = crate::Extras { tags: &tags, ..Default::default() };
+    let extras = crate::Extras { tags: &tags, padding, ..Default::default() };
     let out = py
         .detach(|| crate::encode_with(data, channels, sample_rate, bits_per_sample, valid_frames.as_deref(), &cfg, &extras))
         .map_err(err)?;
@@ -68,7 +69,7 @@ fn encode<'py>(
 
 /// Encode a float32 array of shape (frames, channels), bit for bit.
 #[pyfunction]
-#[pyo3(signature = (samples, sample_rate, block_size=0, level=5, valid_frames=None, threads=1, ref_depth=1, md5=false, tags=None))]
+#[pyo3(signature = (samples, sample_rate, block_size=0, level=5, valid_frames=None, threads=1, ref_depth=1, md5=false, tags=None, padding=0))]
 #[allow(clippy::too_many_arguments)]
 fn encode_float<'py>(
     py: Python<'py>,
@@ -81,6 +82,7 @@ fn encode_float<'py>(
     ref_depth: u8,
     md5: bool,
     tags: Option<Vec<(String, String)>>,
+    padding: u32,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let channels = samples.shape()[1];
     let owned;
@@ -94,7 +96,7 @@ fn encode_float<'py>(
     let cfg = config(sample_rate, block_size, level, threads, ref_depth, md5);
     let tags = tag_list(tags);
     let out = py
-        .detach(|| crate::encode_f32(data, channels, sample_rate, valid_frames.as_deref(), &cfg, &tags))
+        .detach(|| crate::encode_f32_with(data, channels, sample_rate, valid_frames.as_deref(), &cfg, &tags, padding))
         .map_err(err)?;
     Ok(PyBytes::new(py, &out))
 }
@@ -109,6 +111,7 @@ fn header_dict<'py>(py: Python<'py>, info: &StreamInfo) -> PyResult<Bound<'py, P
     d.set_item("num_blocks", info.num_blocks)?;
     d.set_item("num_frames", info.num_frames)?;
     d.set_item("padded", info.flags & crate::format::FLAG_PADDED != 0)?;
+    d.set_item("stream", info.is_stream())?;
     d.set_item("sample_format", if info.sample_format == crate::format::FORMAT_INT { "int" } else { "float" })?;
     Ok(d)
 }
@@ -129,6 +132,9 @@ fn read_header<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyDict>
 }
 
 fn header_extras<'py>(py: Python<'py>, d: &Bound<'py, PyDict>, h: &Header) -> PyResult<()> {
+    // The fixed header with the counts filled in, which a stream-layout
+    // entry only has in its trailer: what `decode_range` takes as `info`.
+    d.set_item("fixed", PyBytes::new(py, &h.info.to_bytes()))?;
     d.set_item("valid_frames", h.valid_frames.clone())?;
     d.set_item("block_offsets", h.block_offsets.clone())?;
     let tags = PyDict::new(py);
@@ -254,11 +260,182 @@ fn decode<'py>(
     }
     let start = h.block_offsets[0] as usize;
     let arr = decode_range(
-        py, &data[..40], &data[start..], h.block_offsets.clone(), 0, 0, h.info.num_frames, channels, dtype, verify, threads,
+        py, &h.info.to_bytes(), &data[start..], h.block_offsets.clone(), 0, 0, h.info.num_frames, channels, dtype, verify, threads,
     )?;
     let d = header_dict(py, &h.info)?;
     header_extras(py, &d, &h)?;
     Ok((arr, d))
+}
+
+/// A complete stream-layout entry as an indexed one, without recoding.
+#[pyfunction]
+fn to_indexed<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    Ok(PyBytes::new(py, &py.detach(|| crate::to_indexed(data)).map_err(err)?))
+}
+
+/// An indexed entry in the stream layout, without recoding.
+#[pyfunction]
+fn to_stream<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    Ok(PyBytes::new(py, &py.detach(|| crate::to_stream(data)).map_err(err)?))
+}
+
+/// Salvage a cut or damaged stream-layout entry. Returns (indexed entry,
+/// {"blocks", "lost_blocks", "had_trailer"}); lost blocks are silence.
+#[pyfunction]
+fn recover<'py>(py: Python<'py>, data: &[u8]) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyDict>)> {
+    let r = py.detach(|| crate::recover(data)).map_err(err)?;
+    let d = PyDict::new(py);
+    d.set_item("blocks", r.blocks)?;
+    d.set_item("lost_blocks", r.lost_blocks)?;
+    d.set_item("had_trailer", r.had_trailer)?;
+    Ok((PyBytes::new(py, &r.entry), d))
+}
+
+/// Replace the tags of an entry. Returns (in_place, bytes): when `in_place`,
+/// `bytes` replaces the first `len(bytes)` bytes of the entry and the rest
+/// is untouched; otherwise `bytes` is the whole rewritten entry.
+#[pyfunction]
+fn retag<'py>(py: Python<'py>, data: &[u8], tags: Vec<(String, String)>) -> PyResult<(bool, Bound<'py, PyBytes>)> {
+    match py.detach(|| crate::retag(data, &tags)).map_err(err)? {
+        crate::Retagged::InPlace { prefix } => Ok((true, PyBytes::new(py, &prefix))),
+        crate::Retagged::Rewritten(e) => Ok((false, PyBytes::new(py, &e))),
+    }
+}
+
+/// Writes a stream-layout entry piece by piece: `head()`, then the bytes
+/// each `push` returns, then `finish()`.
+#[pyclass]
+struct StreamEncoder {
+    inner: Option<crate::StreamEncoder>,
+    float: bool,
+}
+
+#[pymethods]
+impl StreamEncoder {
+    #[new]
+    #[pyo3(signature = (channels, sample_rate, bits_per_sample=16, float=false, block_size=0, level=5, ref_depth=1, md5=false, tags=None, padding=0, group_blocks=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        channels: usize,
+        sample_rate: u32,
+        bits_per_sample: u32,
+        float: bool,
+        block_size: u32,
+        level: u8,
+        ref_depth: u8,
+        md5: bool,
+        tags: Option<Vec<(String, String)>>,
+        padding: u32,
+        group_blocks: Option<u32>,
+    ) -> PyResult<Self> {
+        let cfg = config(sample_rate, block_size, level, 1, ref_depth, md5);
+        let tags = tag_list(tags);
+        let mut inner = if float {
+            crate::StreamEncoder::new_f32(channels, sample_rate, &cfg, &tags, padding)
+        } else {
+            crate::StreamEncoder::new(channels, sample_rate, bits_per_sample, &cfg, &tags, padding)
+        }
+        .map_err(err)?;
+        if let Some(g) = group_blocks {
+            inner.set_group_blocks(g);
+        }
+        Ok(StreamEncoder { inner: Some(inner), float })
+    }
+
+    /// The bytes that open the entry.
+    fn head<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let e = self.inner.as_ref().ok_or_else(|| PyValueError::new_err("the stream is finished"))?;
+        Ok(PyBytes::new(py, e.head()))
+    }
+
+    /// Add a (frames, channels) array (int32, or float32 for a float
+    /// stream); returns the frames that are complete, possibly none.
+    fn push<'py>(&mut self, py: Python<'py>, samples: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyBytes>> {
+        let e = self.inner.as_mut().ok_or_else(|| PyValueError::new_err("the stream is finished"))?;
+        let out = if self.float {
+            let a: PyReadonlyArray2<'py, f32> = samples.extract()?;
+            let v: Vec<f32> = a.as_array().iter().copied().collect();
+            py.detach(|| e.push_f32(&v))
+        } else {
+            let a: PyReadonlyArray2<'py, i32> = samples.extract()?;
+            let v: Vec<i32> = a.as_array().iter().copied().collect();
+            py.detach(|| e.push(&v))
+        }
+        .map_err(err)?;
+        Ok(PyBytes::new(py, &out))
+    }
+
+    /// The last frames and the trailer.
+    fn finish<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let e = self.inner.take().ok_or_else(|| PyValueError::new_err("the stream is finished"))?;
+        Ok(PyBytes::new(py, &py.detach(|| e.finish()).map_err(err)?))
+    }
+}
+
+/// Decodes a stream-layout entry as its bytes arrive.
+#[pyclass]
+struct StreamDecoder {
+    inner: crate::StreamDecoder,
+}
+
+#[pymethods]
+impl StreamDecoder {
+    #[new]
+    fn new() -> Self {
+        StreamDecoder { inner: crate::StreamDecoder::new() }
+    }
+
+    /// Add bytes; returns the (frames, channels) array they completed:
+    /// float32 (the exact samples of a float stream, [-1, 1) otherwise), or
+    /// int32 with `dtype="int32"` for an integer stream. Before the head has
+    /// arrived the array has no columns.
+    #[pyo3(signature = (data, dtype="float32"))]
+    fn push<'py>(&mut self, py: Python<'py>, data: &[u8], dtype: &str) -> PyResult<Bound<'py, PyAny>> {
+        let inner = &mut self.inner;
+        let ints = py.detach(|| inner.push(data)).map_err(err)?;
+        let Some(info) = self.inner.info().copied() else {
+            return Ok(Vec::<f32>::new().into_pyarray(py).reshape([0, 0])?.into_any());
+        };
+        let c = info.channels as usize;
+        let rows = ints.len() / c;
+        match (dtype, info.sample_format == crate::format::FORMAT_INT) {
+            ("int32", true) => Ok(ints.into_pyarray(py).reshape([rows, c])?.into_any()),
+            ("float32", _) => {
+                let mut out = vec![0f32; ints.len()];
+                crate::samples_to_f32(&info, &ints, &mut out);
+                Ok(out.into_pyarray(py).reshape([rows, c])?.into_any())
+            }
+            _ => Err(PyValueError::new_err("dtype must be float32, or int32 for an integer stream")),
+        }
+    }
+
+    /// Header fields once the head has arrived, else None.
+    #[getter]
+    fn info<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(info) = self.inner.info() else { return Ok(None) };
+        let d = header_dict(py, info)?;
+        let tags = PyDict::new(py);
+        for (k, v) in self.inner.tags() {
+            tags.set_item(k, v)?;
+        }
+        d.set_item("tags", tags)?;
+        Ok(Some(d))
+    }
+
+    #[getter]
+    fn finished(&self) -> bool {
+        self.inner.finished()
+    }
+
+    #[getter]
+    fn lost_blocks(&self) -> u32 {
+        self.inner.lost_blocks()
+    }
+
+    #[getter]
+    fn frames(&self) -> u64 {
+        self.inner.frames()
+    }
 }
 
 #[pymodule]
@@ -270,5 +447,11 @@ fn omac(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode_range, m)?)?;
     m.add_function(wrap_pyfunction!(read_info, m)?)?;
     m.add_function(wrap_pyfunction!(read_header, m)?)?;
+    m.add_function(wrap_pyfunction!(to_indexed, m)?)?;
+    m.add_function(wrap_pyfunction!(to_stream, m)?)?;
+    m.add_function(wrap_pyfunction!(recover, m)?)?;
+    m.add_function(wrap_pyfunction!(retag, m)?)?;
+    m.add_class::<StreamEncoder>()?;
+    m.add_class::<StreamDecoder>()?;
     Ok(())
 }

@@ -20,6 +20,13 @@ pub const MAX_REF_DEPTH: u32 = 8;
 
 pub const FIXED_HEADER_SIZE: usize = 40;
 pub const FLAG_PADDED: u16 = 1;
+/// Stream layout (spec 3.6): blocks are framed and the index is a trailer.
+pub const FLAG_STREAM: u16 = 2;
+/// Bytes of the frame header before each block of a stream-layout entry.
+pub const FRAME_HEAD: usize = 14;
+pub const FRAME_SYNC: [u8; 2] = [0xff, 0x4d];
+pub const TRAILER_MAGIC: &[u8; 4] = b"OMtr";
+pub const END_MAGIC: &[u8; 4] = b"OMen";
 
 pub const MIN_BLOCK: u32 = 16;
 pub const MAX_BLOCK: u32 = 65536;
@@ -92,8 +99,11 @@ impl StreamInfo {
     }
 
     pub fn validate(&self) -> Result<(), Error> {
-        if self.flags & !FLAG_PADDED != 0 {
+        if self.flags & !(FLAG_PADDED | FLAG_STREAM) != 0 {
             return Err(Error::Invalid(format!("unknown flags {:#x}", self.flags)));
+        }
+        if self.flags & FLAG_STREAM != 0 && (self.version == VERSION_V1 || self.flags & FLAG_PADDED != 0) {
+            return Err(Error::Invalid("invalid flags for a stream-layout entry".into()));
         }
         if !(1..=65535).contains(&self.channels) {
             return Err(Error::Invalid(format!("channels {} not in 1..65535", self.channels)));
@@ -129,6 +139,17 @@ impl StreamInfo {
     pub fn block_frames(&self, k: u64) -> usize {
         let b = self.block_size as u64;
         (self.num_frames - k * b).min(b) as usize
+    }
+
+    /// Whether the entry is in the stream layout (spec 3.6).
+    pub fn is_stream(&self) -> bool {
+        self.flags & FLAG_STREAM != 0
+    }
+
+    /// Bytes between a block's offset and its CRC: the frame header of the
+    /// stream layout, nothing otherwise.
+    pub fn block_prefix(&self) -> usize {
+        if self.is_stream() { FRAME_HEAD } else { 0 }
     }
 
     /// Offset of `block_offset[0]` in the entry.
@@ -211,6 +232,9 @@ impl Header {
     /// Parse everything before block 0 and check `header_crc`.
     pub fn parse(data: &[u8]) -> Result<Self, Error> {
         let info = StreamInfo::parse(data)?;
+        if info.is_stream() {
+            return crate::stream::parse_header(data);
+        }
         let hs = info.header_size();
         if data.len() < hs {
             return Err(Error::Truncated);

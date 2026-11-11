@@ -3,18 +3,22 @@
 //! in channels. The bitstream is specified in `docs/omac.md`.
 
 pub mod bits;
+pub mod container;
 pub mod decode;
 pub mod encode;
 pub mod float;
 pub mod format;
 mod lpc;
 pub mod md5;
+pub mod stream;
 #[cfg(feature = "python")]
 mod python;
 
 pub use decode::{decode_all, decode_range, verify, Sample, Verified};
 pub use encode::{encode, encode_with, EncoderConfig, Extras};
-pub use float::{encode_f32, samples_to_f32};
+pub use container::{retag, Retagged};
+pub use float::{encode_f32, encode_f32_with, samples_to_f32};
+pub use stream::{recover, to_indexed, to_stream, Recovered, StreamDecoder, StreamEncoder};
 pub use format::{Header, StreamInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -117,13 +117,7 @@ fn tags_and_md5() {
 }
 
 fn fix_header_crc(d: &mut [u8]) {
-    let h_end = {
-        let info = omac::StreamInfo::parse(d).unwrap();
-        let io = info.index_offset();
-        u64::from_le_bytes(d[io..io + 8].try_into().unwrap()) as usize
-    };
-    let crc = crc32c::crc32c_append(crc32c::crc32c(&d[..32]), &d[40..h_end]);
-    d[32..36].copy_from_slice(&crc.to_le_bytes());
+    omac::container::fix_crcs(d);
 }
 
 #[test]
