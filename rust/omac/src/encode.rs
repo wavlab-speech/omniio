@@ -669,6 +669,9 @@ struct Work {
     /// Tukey windows by length.
     wins: Vec<(usize, Vec<f64>, Vec<i16>)>,
     xw16: Vec<i16>,
+    /// The halves of wide samples and their sum (`wide_autocorrelation`).
+    wide: [Vec<i16>; 3],
+    wide_xw: Vec<i32>,
     /// The payload's coded values as 16-bit integers, when they fit; empty otherwise.
     v16: Vec<i16>,
     rs16: Vec<i16>,
@@ -1017,9 +1020,9 @@ const AC_LAGS: usize = 33;
 const WINDOW_POWER: f64 = 0.6875;
 
 /// Windowed autocorrelation of `x` (lags `0..=max_order`) into `ac`.
-/// Computed in exact integer arithmetic on the windowed samples scaled to 15
-/// bits (see below), for every sample width: on real 24-bit recordings this
-/// gives the same sizes as double precision on the full samples.
+/// Computed in exact integer arithmetic: on the windowed samples scaled to
+/// 15 bits when the sub-block's peak fits 16 bits, and to 26 bits otherwise
+/// (`wide_autocorrelation`).
 #[inline(always)]
 fn windowed_autocorrelation(x: &[i32], x16: Option<&[i16]>, max_order: usize, wk: &mut Work, ac: &mut [f64; AC_LAGS]) {
     let m = x.len();
@@ -1048,9 +1051,13 @@ fn windowed_autocorrelation(x: &[i32], x16: Option<&[i16]>, max_order: usize, wk
         *ac = [0.0; AC_LAGS];
         return;
     }
+    let bits = 32 - peak.leading_zeros() as i32;
+    if bits - 14 > WIDE_ANALYSIS_DOWN {
+        let Work { wins, wide, wide_xw, .. } = wk;
+        return wide_autocorrelation(x, &wins[wi].1, peak, max_order, wide, wide_xw, ac);
+    }
     // Shift so that the peak has 14 magnitude bits, then apply the
     // window as a Q15 integer, rounding to nearest.
-    let bits = 32 - peak.leading_zeros() as i32;
     let up = (14 - bits).max(0) as u32;
     let mut down = (bits - 14).max(0) as u32;
     if (peak as i64 + ((1i64 << down) >> 1)) >> down > lpc::XCORR_MAX as i64 {
@@ -1088,6 +1095,80 @@ fn windowed_autocorrelation(x: &[i32], x16: Option<&[i16]>, max_order: usize, wk
             let r = lpc::autocorr_i16_padded::<$l>(&wk.xw16, use_simd());
             for (o, &v) in ac[..$l].iter_mut().zip(&r) {
                 *o = v as f64 * unscale;
+            }
+        }};
+    }
+    match max_order {
+        0..=12 => kernel!(13),
+        13..=16 => kernel!(17),
+        _ => kernel!(33),
+    }
+}
+
+/// Bits the 15-bit kernel may drop from a sub-block's samples (16-bit audio
+/// at full scale drops two). Wider sub-blocks take `wide_autocorrelation`.
+const WIDE_ANALYSIS_DOWN: i32 = 2;
+
+dispatch_simd! {
+    /// `windowed_autocorrelation` for samples of more than 16 bits, exact to
+    /// 26 bits.
+    ///
+    /// Rounding such samples to 15 bits acts as white noise 84 dB under the
+    /// peak, and a clean 24-bit recording has a floor far below that: a
+    /// predictor fitted to the rounded samples does not reach it (entries 10
+    /// to 19% larger on 24-bit/96 kHz microphone tracks). Here the windowed
+    /// sample is kept to 26 bits and split as `hi * 2^13 + lo`, both halves
+    /// small enough for the 16-bit kernel, and
+    /// `ac(x) = 2^26 ac(hi) + 2^13 (ac(hi + lo) - ac(hi) - ac(lo)) + ac(lo)`:
+    /// three runs of that kernel, all exact integers.
+    fn wide_autocorrelation(x: &[i32], win: &[f64], peak: u32, max_order: usize, bufs: &mut [Vec<i16>; 3], xw: &mut Vec<i32>, ac: &mut [f64; AC_LAGS]) => wide_autocorrelation_impl
+}
+
+#[inline(always)]
+fn wide_autocorrelation_impl(x: &[i32], win: &[f64], peak: u32, max_order: usize, bufs: &mut [Vec<i16>; 3], xw: &mut Vec<i32>, ac: &mut [f64; AC_LAGS]) {
+    let m = x.len();
+    // The peak to 25 magnitude bits: after rounding, |xw| <= 2^25 + 1, so
+    // |hi| <= 2^12 + 1, |lo| <= 2^12 and |hi + lo| < 2^14.
+    let bits = 32 - peak.leading_zeros() as i32;
+    let up = (25 - bits).max(0) as u32;
+    let down = (bits - 25).max(0) as u32;
+    let half = (1i64 << down) >> 1;
+    let padded = lpc::AUTOCORR_LEAD + m.div_ceil(16) * 16;
+    let [hi, lo, sum] = bufs;
+    for b in [&mut *hi, &mut *lo, &mut *sum] {
+        b.clear();
+        b.resize(padded, 0);
+    }
+    let at = lpc::AUTOCORR_LEAD;
+    // The window is applied in double precision (exact for 26-bit samples
+    // up to the final rounding, and the same on every CPU): a 15-bit window
+    // would itself add an error 90 dB under the signal. Two plain loops, so
+    // that each is vectorized: the windowed samples, then their halves.
+    xw.clear();
+    xw.extend(x.iter().zip(win.iter()).map(|(&v, &w)| {
+        let xs = if down == 0 { v << up } else { ((v as i64 + half) >> down) as i32 };
+        // SAFETY: |xs * w| <= 2^25 + 1, far inside i32.
+        unsafe { (xs as f64 * w + 0.5).floor().to_int_unchecked::<i32>() }
+    }));
+    let (hi_s, lo_s, sum_s) = (&mut hi[at..at + m], &mut lo[at..at + m], &mut sum[at..at + m]);
+    for i in 0..m {
+        let v = xw[i];
+        let h = (v + (1 << 12)) >> 13;
+        let l = v - (h << 13);
+        hi_s[i] = h as i16;
+        lo_s[i] = l as i16;
+        sum_s[i] = (h + l) as i16;
+    }
+    let scale = (1u64 << up) as f64 / (1u64 << down) as f64;
+    let unscale = 1.0 / (scale * scale);
+    macro_rules! kernel {
+        ($l:literal) => {{
+            let hh = lpc::autocorr_i16_padded::<$l>(hi, use_simd());
+            let ll = lpc::autocorr_i16_padded::<$l>(lo, use_simd());
+            let ss = lpc::autocorr_i16_padded::<$l>(sum, use_simd());
+            for k in 0..$l {
+                let cross = ss[k] - hh[k] - ll[k];
+                ac[k] = (hh[k] as f64 * 67108864.0 + cross as f64 * 8192.0 + ll[k] as f64) * unscale;
             }
         }};
     }

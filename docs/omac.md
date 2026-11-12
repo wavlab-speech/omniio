@@ -491,7 +491,12 @@ Non-normative; describes the intended reader.
 - Encoder (non-normative choices).
   - Analysis: a Tukey-windowed autocorrelation of the smallest sub-blocks
     (512 frames at the default level), computed in exact integer arithmetic
-    on the windowed samples scaled to 15 bits by the sub-block's peak.
+    on the windowed samples scaled by the sub-block's peak: to 15 bits when
+    the peak fits 16 bits, and to 26 bits otherwise, as two 13-bit halves
+    through the same 16-bit kernel. The wider form matters for clean
+    recordings of more than 16 bits, whose noise floor lies below what 15
+    bits can represent: without it, 24-bit/96 kHz microphone tracks came out
+    10 to 19% larger than FLAC's.
   - Sub-block tree: a larger sub-block is estimated from the sum of its
     parts' autocorrelations, and a node is split when its children are
     estimated cheaper. Sub-blocks of up to four units are coded from those
@@ -592,6 +597,10 @@ Non-normative; describes the intended reader.
   layout conversion, recovery and error exits.
 - C API (`tests/capi.rs`): a C99 program compiled with `-Wall -Wextra
   -Werror -pedantic` calls every function; clean under valgrind.
+- Hi-res music (`~/omac_bench/hires/verify_hires.py`, not part of CI):
+  public-domain 24-bit/96 kHz recordings (82 minutes of stereo piano as 31
+  tracks, and a 25-minute session of 11 microphones as one entry) at every
+  level, checked against the source FLAC files' own MD5.
 - At scale (`~/omac_bench/scale/verify_scale.py`, not part of CI): every
   lossless entry of the OMNIIO audio archives is decoded, encoded, decoded
   again and compared, then verified against its MD5.
