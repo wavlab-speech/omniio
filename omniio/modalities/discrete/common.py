@@ -47,6 +47,7 @@ def dtype_for(bits: int) -> np.dtype:
 
 
 MAX_PACKED_BITS = 56    # the unpacker reads 8-byte windows starting mid-byte; wider values store as u64
+MAX_VOCAB = (1 << 32) - 1   # vocab is serialized as u32 (0 = unknown); largest token is MAX_VOCAB - 1
 
 
 def bits_for(vocab: int) -> int:
@@ -100,25 +101,47 @@ def unpack_bits(buf: bytes, bits: int, n: int, bit_offset: int = 0) -> np.ndarra
     return vals.astype(dtype_for(bits))
 
 
+def validate_rate(rate) -> float:
+    """Normalize a per-stream rate to the float32 value stored on disk (0.0 = no time
+    axis). Rejects rates that are not finite, non-negative and representable as float32,
+    so metadata never diverges from what the header round-trips (a positive rate must not
+    underflow to 0 or overflow to inf once serialized)."""
+    r = float(rate or 0.0)
+    if r == 0.0:
+        return 0.0
+    if not math.isfinite(r) or r < 0.0:
+        raise ValueError(f"rate must be finite and non-negative (0 = no time axis), got {rate!r}")
+    with np.errstate(over="ignore"):
+        r32 = float(np.float32(r))          # may overflow to inf; caught just below
+    if r32 == 0.0 or not math.isfinite(r32):
+        raise ValueError(f"rate {rate!r} is not representable as float32 (underflows to 0 or overflows)")
+    return r32
+
+
 # ------------------------------------------------------------------ encode / decode
 def encode(streams: Sequence[np.ndarray], vocab_sizes: Sequence[int], rates: Sequence[float], *,
            compress: bool = False, compression_level: int = 3) -> tuple[bytes, list[StreamInfo]]:
     if not (len(streams) == len(vocab_sizes) == len(rates)):
         raise ValueError("streams, vocab_sizes and rates must have the same length")
-    infos, chunks = [], []
+    # validate everything up front, before packing/compressing any payload
+    infos, arrays = [], []
     for s, v, r in zip(streams, vocab_sizes, rates):
-        a = np.asarray(s)
+        a = np.ascontiguousarray(s)
         if a.ndim != 1:
             raise ValueError(f"each stream must be 1-D, got shape {a.shape}")
-        if a.size and (not np.issubdtype(a.dtype, np.integer) or int(a.min()) < 0):
+        if not np.issubdtype(a.dtype, np.integer):
+            raise ValueError(f"streams must hold integer tokens, got dtype {a.dtype}")
+        if a.size and int(a.min()) < 0:
             raise ValueError("streams must hold non-negative integers")
         vmax = int(a.max()) if a.size else 0
         vocab = int(v) if v else vmax + 1
         if vmax >= vocab:
             raise ValueError(f"value {vmax} outside the alphabet of size {vocab}")
-        bits = bits_for(vocab)
-        infos.append(StreamInfo(length=int(a.size), bits=bits, vocab=vocab, rate=float(r or 0.0)))
-        chunks.append(pack_bits(a, bits))
+        if not 1 <= vocab <= MAX_VOCAB:
+            raise ValueError(f"vocab_size {vocab} exceeds the on-disk limit of {MAX_VOCAB} (u32 header field)")
+        infos.append(StreamInfo(length=int(a.size), bits=bits_for(vocab), vocab=vocab, rate=validate_rate(r)))
+        arrays.append(a)
+    chunks = [pack_bits(a, i.bits) for a, i in zip(arrays, infos)]
     payload = b"".join(chunks)
     flags = 0
     if compress:
@@ -266,6 +289,23 @@ def decode(blob: bytes, streams: Optional[Sequence[int]] = None) -> tuple[list[S
     return infos, out
 
 
+def _time_to_frame(t: float, info: StreamInfo, *, ceil: bool) -> int:
+    """Map a time in seconds to an element index for this stream, clipped to [0, length].
+    Compares against the stream's duration before multiplying so a huge finite or infinite
+    bound clips to the end instead of overflowing when multiplied by the rate; NaN is
+    rejected."""
+    if math.isnan(t):
+        raise ValueError("time bound must not be NaN")
+    if info.rate <= 0.0:                     # a time bound was given, so a rate is required
+        raise ValueError("time-based slicing needs a per-stream rate (units per second)")
+    if t <= 0.0:
+        return 0
+    if t >= info.length / info.rate:        # also catches +inf -> end of stream
+        return info.length
+    f = t * info.rate                       # finite now (t < duration)
+    return int(math.ceil(f)) if ceil else int(math.floor(f))
+
+
 def slice_indices(info: StreamInfo, start_time: Optional[float], end_time: Optional[float],
                   start_frame: Optional[int], end_frame: Optional[int]) -> tuple[int, int]:
     """[start, end) element range of a stream. Frames (elements) take priority over
@@ -275,13 +315,9 @@ def slice_indices(info: StreamInfo, start_time: Optional[float], end_time: Optio
     if start_frame is not None:
         lo = max(lo, int(start_frame))
     elif start_time is not None:
-        if info.rate <= 0:
-            raise ValueError("time-based slicing needs a per-stream rate (units per second)")
-        lo = max(lo, int(math.floor(start_time * info.rate)))
+        lo = max(lo, _time_to_frame(float(start_time), info, ceil=False))
     if end_frame is not None:
         hi = min(hi, int(end_frame))
     elif end_time is not None:
-        if info.rate <= 0:
-            raise ValueError("time-based slicing needs a per-stream rate (units per second)")
-        hi = min(hi, int(math.ceil(end_time * info.rate)))
+        hi = min(hi, _time_to_frame(float(end_time), info, ceil=True))
     return lo, max(lo, hi)

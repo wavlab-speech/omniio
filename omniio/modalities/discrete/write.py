@@ -9,8 +9,20 @@ import numpy as np
 from omniio.modalities.discrete.common import encode
 
 
+def _stream_key(k: str) -> int:
+    """Numeric index of a ``stream_<n>`` npz key, so ``stream_10`` sorts after ``stream_2``."""
+    try:
+        return int(k[len("stream_"):])
+    except ValueError as e:
+        raise ValueError(f"npz stream key {k!r} is not of the form 'stream_<int>'") from e
+
+
 def _as_streams(source: Any) -> tuple[list[np.ndarray], Optional[list], Optional[list], Optional[str]]:
-    """-> (streams, vocab_sizes, rates, codec) from the accepted source forms."""
+    """-> (streams, vocab_sizes, rates, codec) from the accepted source forms.
+
+    Values keep their original (integer) dtype here; ``common.encode`` validates dtype
+    and range, so a float/negative/out-of-range source is rejected rather than silently
+    truncated or wrapped."""
     vocab = rates = codec = None
     if isinstance(source, (str, Path)):
         p = Path(source)
@@ -19,7 +31,7 @@ def _as_streams(source: Any) -> tuple[list[np.ndarray], Optional[list], Optional
                 if "streams" in z:                          # object-free: stream_0, stream_1, ... or one 2-D array
                     source = z["streams"]
                 else:
-                    keys = sorted(k for k in z.files if k.startswith("stream_"))
+                    keys = sorted((k for k in z.files if k.startswith("stream_")), key=_stream_key)
                     source = [z[k] for k in keys] if keys else z[z.files[0]]
                 if "vocab_sizes" in z: vocab = z["vocab_sizes"].tolist()
                 if "rates" in z: rates = z["rates"].tolist()
@@ -28,8 +40,13 @@ def _as_streams(source: Any) -> tuple[list[np.ndarray], Optional[list], Optional
     if isinstance(source, dict):
         vocab = source.get("vocab_sizes", source.get("vocab_size", vocab))
         rates = source.get("rates", source.get("rate", rates))
-        codec = source.get("codec")
+        codec = source.get("codec", codec)
         source = source["streams"]
+    if not isinstance(source, (np.ndarray, list, tuple)):        # torch tensors and the like
+        try:
+            source = np.asarray(source.detach().cpu() if hasattr(source, "detach") else source)
+        except Exception as e:  # noqa: BLE001
+            raise TypeError(f"unsupported discrete source {type(source).__name__}") from e
     if isinstance(source, np.ndarray):
         if source.ndim == 1:
             streams = [source]
@@ -37,14 +54,9 @@ def _as_streams(source: Any) -> tuple[list[np.ndarray], Optional[list], Optional
             streams = [source[i] for i in range(source.shape[0])]   # (n_streams, T): stream-major
         else:
             raise ValueError(f"expected a 1-D or 2-D array, got shape {source.shape}")
-    elif isinstance(source, (list, tuple)):
-        streams = [np.asarray(s) for s in source]
     else:
-        try:                                                     # torch tensors and the like
-            return _as_streams(np.asarray(source.detach().cpu() if hasattr(source, "detach") else source))
-        except Exception as e:  # noqa: BLE001
-            raise TypeError(f"unsupported discrete source {type(source).__name__}") from e
-    return [np.ascontiguousarray(s).astype(np.int64, copy=False) for s in streams], vocab, rates, codec
+        streams = [np.asarray(s) for s in source]
+    return [np.ascontiguousarray(s) for s in streams], vocab, rates, codec
 
 
 def _broadcast(x, n: int, name: str) -> list:
@@ -77,7 +89,8 @@ def discrete_write(
         item_id:    Unique identifier for this sample.
         vocab_size: Alphabet size, one for all streams or one per stream (default:
                     ``max + 1`` per stream — pass it explicitly so the bit width is
-                    stable across entries).
+                    stable across entries). Must be ``<= 2**32 - 1`` (the on-disk header
+                    stores it as a u32), so the largest token is ``2**32 - 2``.
         rate:       Units per second, one for all streams or one per stream; enables
                     time-based slicing on read. None = no time axis.
         codec:      Free-form provenance (e.g. ``"encodec_24khz_6kbps"``); stored in the
